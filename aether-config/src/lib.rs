@@ -113,7 +113,10 @@ fn default_code_challenge_method() -> String {
 }
 
 fn default_scope() -> String {
-    "openid email profile".to_string()
+    // Canonical scope set: every RP on a shared IdP client must request exactly
+    // this set or the provider's per-user consent record flip-flops (kanidm
+    // demands exact set equality with the user's last consent).
+    "openid profile email groups".to_string()
 }
 
 fn default_cookie_name() -> String {

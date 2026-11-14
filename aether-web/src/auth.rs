@@ -102,6 +102,11 @@ impl UserRole {
 pub struct AuthState {
     pub oidc_client: Option<DiscoveredClient>,
     pub dev_config: Option<DevConfig>,
+    /// OAuth scope requested on the authorize redirect. Sourced from
+    /// `OidcConfig::scope` (serde default: the canonical `openid profile email
+    /// groups` set) so configured and default deployments request the same
+    /// consent set.
+    pub oidc_scope: String,
 }
 
 impl AuthState {
@@ -128,6 +133,9 @@ impl AuthState {
         Ok(Self {
             oidc_client,
             dev_config,
+            oidc_scope: oidc_config
+                .map(|c| c.scope.clone())
+                .unwrap_or_else(|| "openid profile email groups".to_string()),
         })
     }
 
@@ -228,7 +236,7 @@ async fn oidc_login(State(app_state): State<AppState>, session: Session) -> impl
 
         // Manually build the authorization URL with PKCE parameters
         let auth_url = oidc_client.auth_url(&openid::Options {
-            scope: Some("openid email profile".to_string()),
+            scope: Some(app_state.auth.oidc_scope.clone()),
             state: Some(state),
             ..Default::default()
         });

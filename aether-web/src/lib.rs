@@ -1080,7 +1080,7 @@ async fn oidc_login_with_client(
 
         // Manually build the authorization URL with PKCE parameters
         let auth_url = oidc_client.auth_url(&openid::Options {
-            scope: Some("openid email profile".to_string()),
+            scope: Some(app_state.auth.oidc_scope.clone()),
             state: Some(state),
             ..Default::default()
         });
