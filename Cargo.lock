@@ -19,7 +19,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "aether-api"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "aether-auth",
  "aether-config",
@@ -33,7 +33,7 @@ dependencies = [
 
 [[package]]
 name = "aether-auth"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "aether-core",
  "anyhow",
@@ -47,7 +47,7 @@ dependencies = [
 
 [[package]]
 name = "aether-bin"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "aether-config",
  "aether-core",
@@ -67,7 +67,7 @@ dependencies = [
 
 [[package]]
 name = "aether-cli"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "aether-config",
  "aether-core",
@@ -84,7 +84,7 @@ dependencies = [
 
 [[package]]
 name = "aether-config"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "aether-core",
  "serde",
@@ -97,7 +97,7 @@ dependencies = [
 
 [[package]]
 name = "aether-core"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "serde",
  "serde_json",
@@ -107,7 +107,7 @@ dependencies = [
 
 [[package]]
 name = "aether-mcp"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "aether-api",
  "aether-auth",
@@ -144,7 +144,7 @@ dependencies = [
 
 [[package]]
 name = "aether-web"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "aether-config",
  "aether-core",
@@ -704,6 +704,28 @@ dependencies = [
  "block-buffer",
  "const-oid",
  "crypto-common",
+ "subtle",
+]
+
+[[package]]
+name = "dirs"
+version = "5.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "44c45a9d03d6676652bcb5e724c7e988de1acad23a711b5217ab9cbecbec2225"
+dependencies = [
+ "dirs-sys",
+]
+
+[[package]]
+name = "dirs-sys"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "520f05a5cbd335fae5a99ff7a6ab8627577660ee5cfd6a94a6a929b52ff0321c"
+dependencies = [
+ "libc",
+ "option-ext",
+ "redox_users",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]
@@ -946,6 +968,15 @@ name = "hermit-abi"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc0fef456e4baa96da950455cd02c081ca953b141298e41db3fc7e36b1da849c"
+
+[[package]]
+name = "hmac"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c49c37c09c17a53d937dfbb742eb3a961d65a994e6bcdcf37e7399d0cc8ab5e"
+dependencies = [
+ "digest",
+]
 
 [[package]]
 name = "http"
@@ -1376,6 +1407,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f9fbbcab51052fe104eb5e5d351cf728d30a5be1fe14d9be8a3b097481fb97de"
 
 [[package]]
+name = "libredox"
+version = "0.1.25"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "61ff90caf6077a803a240f62fdbe88645a890bbca49ef8174c3cb0404362171d"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "litemap"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1680,6 +1720,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "option-ext"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
+
+[[package]]
 name = "overload"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1735,13 +1781,15 @@ dependencies = [
 
 [[package]]
 name = "pep"
-version = "0.3.0"
+version = "0.5.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6fc38ccff79670a7ad117434eb6221a5e62a9130eed1a62bf6abb43e2cb3f0b4"
+checksum = "c67a2eb6f1e08a928a2a252d8d79aff5e775397ac759ec803d0ee662d35c6bba"
 dependencies = [
  "anyhow",
  "axum",
  "base64 0.22.1",
+ "dirs",
+ "hmac",
  "http 1.3.1",
  "jsonwebtoken",
  "rand 0.8.5",
@@ -2002,6 +2050,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7251471db004e509f4e75a62cca9435365b5ec7bcdff530d612ac7c87c44a792"
 dependencies = [
  "bitflags 2.9.1",
+]
+
+[[package]]
+name = "redox_users"
+version = "0.4.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ba009ff324d1fc1b900bd1fdb31564febe58a8ccc8a6fdbb93b543d33b13ca43"
+dependencies = [
+ "getrandom 0.2.16",
+ "libredox",
+ "thiserror 1.0.69",
 ]
 
 [[package]]

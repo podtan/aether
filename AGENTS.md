@@ -270,7 +270,8 @@ Bearer tokens on the MCP endpoints are validated locally against the issuer's
 JWKS (PEP `ResourceServerClient`). The discovery document and JWKS are fetched
 at startup (bounded, never blocking boot on an IdP outage), shared process-wide
 per issuer, and re-warmed just past PEP's 1 h cache expiry — a slow identity
-provider therefore never lands its round-trip latency on a user request.
+provider therefore never lands its round-trip latency on a user request. Every
+IdP fetch PEP makes is bounded by its default client (5 s connect / 15 s total).
 
 Responses a client must distinguish:
 

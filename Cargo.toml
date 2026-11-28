@@ -34,9 +34,9 @@ tokio-stream = "0.1"
 strsim = "0.11"
 
 [workspace.package]
-version = "0.3.6"
+version = "0.3.7"
 edition = "2021"
 authors = ["Aether Team"]
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/AAG81/aether"
+repository = "https://github.com/Podtan/aether"
 description = "A Rust-based application for dynamically exposing external RESTful APIs as Model Context Protocol (MCP) endpoints"

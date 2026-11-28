@@ -96,30 +96,29 @@ async fn shared_validator(issuer_url: &str) -> (Arc<ResourceServerClient>, bool)
     }
 }
 
-/// Upper bound on one IdP warm-up (discovery + JWKS). A slow-but-alive IdP is
-/// exactly the case being moved off the request path (measured ~13 s live), so
-/// the bound must cover it; an IdP slower than this is an outage — the request
-/// path then fails loud as 503 instead of boot hanging (zero-downtime law).
-const AUTH_WARMUP_TIMEOUT: Duration = Duration::from_secs(20);
+/// Process-level backstop on one IdP warm-up (discovery + JWKS). PEP's IdP
+/// client is itself bounded (connect 5 s / total 15 s per fetch, by default
+/// since 0.5.22), so this budget is sized to cover PEP's own worst case — two
+/// fetches at its total timeout — plus margin: it must never preempt a fetch
+/// PEP would complete. It exists only so boot can never hang on an IdP outage
+/// (zero-downtime law) even if PEP's bound were to regress.
+const AUTH_WARMUP_TIMEOUT: Duration =
+    Duration::from_secs(2 * pep::oidc::resource_server::DEFAULT_IDP_TIMEOUT.as_secs() + 5);
 
-/// PEP expires its discovery/JWKS caches after 1 h, which would put the next
-/// IdP round-trip back on a user request. Re-warm just past expiry; the ~30 s
-/// residual window per hour is closed properly by stale-while-revalidate in
-/// PEP (requested upstream).
+/// PEP expires its discovery/JWKS caches after 1 h; re-warm just past expiry
+/// so the next IdP round-trip never lands on a user request. PEP 0.5 serves
+/// stale keys while a single-flight forced refresh runs, which bounds the
+/// residual — but only a warm fetch moves that cost off the request path.
 const IDP_REFRESH_INTERVAL: Duration = Duration::from_secs(3630);
 
 async fn warm_idp_caches(validator: &ResourceServerClient, issuer_url: &str) {
     // PEP fetches the discovery document and JWKS lazily, inside the first
     // validated request: a slow IdP lands its FULL round-trip latency on a
     // user call — measured at 2 x IdP latency (6.0 s with a 3 s IdP; ~13 s
-    // per call reported live). Fetching here moves that cost off the request
-    // path; a failure only logs — the request path retries (and fails loud).
-    let warm = async {
-        let doc = validator.get_discovery_document(issuer_url).await?;
-        validator.get_jwks(&doc.jwks_uri).await?;
-        Ok::<(), PepError>(())
-    };
-    match tokio::time::timeout(AUTH_WARMUP_TIMEOUT, warm).await {
+    // per call reported live). `warm` performs exactly those two fetches up
+    // front, each bounded by PEP's own IdP client timeouts; a failure only
+    // logs — the request path retries (and fails loud as 503 if it persists).
+    match tokio::time::timeout(AUTH_WARMUP_TIMEOUT, validator.warm(issuer_url)).await {
         Ok(Ok(())) => info!("IdP caches warmed for issuer: {}", issuer_url),
         Ok(Err(e)) => warn!(
             "IdP warm-up failed for issuer {} (requests will retry and surface 503 if it persists): {}",
@@ -269,6 +268,23 @@ pub async fn mcp_auth_middleware(
                 warn!(
                     "auth_degraded: IdP lookup failed for issuer {}: {}",
                     issuer_url, msg
+                );
+                Ok(auth_degraded_response(
+                    auth_state.api_name.as_deref(),
+                    auth_state.server_base_url.as_deref(),
+                ))
+            }
+            // PEP 0.5: an authorization-critical upstream failure after the
+            // token itself validated (e.g. claims enrichment unavailable).
+            // Retryable is the same fail-loud 503 class; non-retryable is a
+            // deny and falls through to the 401 arm below.
+            PepError::AuthDegraded {
+                retryable: true,
+                detail,
+            } => {
+                warn!(
+                    "auth_degraded: authorization claims unavailable for issuer {}: {}",
+                    issuer_url, detail
                 );
                 Ok(auth_degraded_response(
                     auth_state.api_name.as_deref(),
