@@ -190,8 +190,13 @@ pub async fn handle_message(
         let response = app_state.server.handle_request(request).await;
         debug!("Generated MCP response: {:?}", response);
 
-        // Send response via SSE if session exists
-        if let Ok(connections) = app_state.sse_state.connections.try_read() {
+        // Send response via SSE if session exists.
+        // Plain read().await, never try_read(): the write side holds the lock only
+        // for a statement-scoped insert, and a failed try_read used to skip
+        // delivery SILENTLY — 202 accepted with no event ever sent, so the client
+        // hangs on a response that never comes. Deliver or fail loud.
+        {
+            let connections = app_state.sse_state.connections.read().await;
             if let Some(sender) = connections.get(session_id) {
                 // Send the MCP response as a 'message' event in the SSE stream
                 let response_json = serde_json::to_string(&response).unwrap_or_default();
@@ -1105,8 +1110,10 @@ async fn handle_api_message(
             api_name, response
         );
 
-        // Send response via SSE if session exists
-        if let Ok(connections) = app_state.sse_state.connections.try_read() {
+        // Send response via SSE if session exists — read().await, never try_read():
+        // a contended try_read used to drop the response silently (see above).
+        {
+            let connections = app_state.sse_state.connections.read().await;
             if let Some(sender) = connections.get(&session_key) {
                 let response_json = serde_json::to_string(&response).unwrap_or_default();
                 let event = Event::default()
@@ -1831,8 +1838,10 @@ pub async fn handle_dedicated_message(
             state.api_name, response
         );
 
-        // Send response via SSE if session exists
-        if let Ok(connections) = state.sse_state.connections.try_read() {
+        // Send response via SSE if session exists — read().await, never try_read():
+        // a contended try_read used to drop the response silently (see above).
+        {
+            let connections = state.sse_state.connections.read().await;
             if let Some(sender) = connections.get(&session_key) {
                 let response_json = serde_json::to_string(&response).unwrap_or_default();
                 let event = Event::default()

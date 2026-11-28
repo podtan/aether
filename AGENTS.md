@@ -264,6 +264,21 @@ When changing types in `aether-core`:
 4. Update config schema and examples
 5. Test with real API requiring that auth method
 
+### MCP Endpoint Auth (OAuth 2.1 / OIDC, `mcp_auth`)
+
+Bearer tokens on the MCP endpoints are validated locally against the issuer's
+JWKS (PEP `ResourceServerClient`). The discovery document and JWKS are fetched
+at startup (bounded, never blocking boot on an IdP outage), shared process-wide
+per issuer, and re-warmed just past PEP's 1 h cache expiry — a slow identity
+provider therefore never lands its round-trip latency on a user request.
+
+Responses a client must distinguish:
+
+- `401` + `WWW-Authenticate` — the token is missing, malformed, or fails
+  validation. Re-authenticating is the right reaction.
+- `503` `{"error":"auth_degraded"}` + `Retry-After` — the issuer could not be
+  reached; the token was never judged. Retry later; do NOT start an auth flow.
+
 ## Testing
 
 ### Manual Testing

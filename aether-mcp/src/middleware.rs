@@ -8,7 +8,10 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use pep::oidc::resource_server::ResourceServerClient;
-use std::sync::Arc;
+use pep::PepError;
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 use tracing::{debug, info, warn};
 
 /// Extension that carries the forwarded Authorization header value
@@ -49,17 +52,95 @@ impl AuthMiddlewareState {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("issuer_url required when mcp_auth.enabled=true"))?;
 
-        let validator = ResourceServerClient::new();
-
-        info!("Created auth middleware for issuer: {}", issuer_url);
+        let (validator, created) = shared_validator(issuer_url).await;
+        if created {
+            info!("Created auth middleware for issuer: {}", issuer_url);
+            warm_idp_caches(&validator, issuer_url).await;
+            spawn_idp_refresher(validator.clone(), issuer_url.clone());
+        } else {
+            debug!("Reusing shared IdP validator for issuer: {}", issuer_url);
+        }
 
         Ok(Self {
             config,
-            validator: Arc::new(validator),
+            validator,
             server_base_url,
             api_name,
         })
     }
+}
+
+/// Process-wide validators keyed by issuer URL. PEP's discovery/JWKS caches live
+/// inside the `ResourceServerClient`, so every API that builds its own client
+/// pays its own cold IdP fetches (and its own hourly expiry) against the SAME
+/// identity provider. Sharing one validator per issuer makes that once per
+/// process, not once per API.
+static IDP_VALIDATORS: OnceLock<tokio::sync::RwLock<HashMap<String, Arc<ResourceServerClient>>>> =
+    OnceLock::new();
+
+/// Returns the shared validator for `issuer_url` and whether it was just created
+/// (the caller warms and attaches a refresher only on creation).
+async fn shared_validator(issuer_url: &str) -> (Arc<ResourceServerClient>, bool) {
+    let registry = IDP_VALIDATORS.get_or_init(|| tokio::sync::RwLock::new(HashMap::new()));
+    if let Some(existing) = registry.read().await.get(issuer_url) {
+        return (existing.clone(), false);
+    }
+    let mut write = registry.write().await;
+    match write.get(issuer_url) {
+        Some(existing) => (existing.clone(), false),
+        None => {
+            let fresh = Arc::new(ResourceServerClient::new());
+            write.insert(issuer_url.to_string(), fresh.clone());
+            (fresh, true)
+        }
+    }
+}
+
+/// Upper bound on one IdP warm-up (discovery + JWKS). A slow-but-alive IdP is
+/// exactly the case being moved off the request path (measured ~13 s live), so
+/// the bound must cover it; an IdP slower than this is an outage — the request
+/// path then fails loud as 503 instead of boot hanging (zero-downtime law).
+const AUTH_WARMUP_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// PEP expires its discovery/JWKS caches after 1 h, which would put the next
+/// IdP round-trip back on a user request. Re-warm just past expiry; the ~30 s
+/// residual window per hour is closed properly by stale-while-revalidate in
+/// PEP (requested upstream).
+const IDP_REFRESH_INTERVAL: Duration = Duration::from_secs(3630);
+
+async fn warm_idp_caches(validator: &ResourceServerClient, issuer_url: &str) {
+    // PEP fetches the discovery document and JWKS lazily, inside the first
+    // validated request: a slow IdP lands its FULL round-trip latency on a
+    // user call — measured at 2 x IdP latency (6.0 s with a 3 s IdP; ~13 s
+    // per call reported live). Fetching here moves that cost off the request
+    // path; a failure only logs — the request path retries (and fails loud).
+    let warm = async {
+        let doc = validator.get_discovery_document(issuer_url).await?;
+        validator.get_jwks(&doc.jwks_uri).await?;
+        Ok::<(), PepError>(())
+    };
+    match tokio::time::timeout(AUTH_WARMUP_TIMEOUT, warm).await {
+        Ok(Ok(())) => info!("IdP caches warmed for issuer: {}", issuer_url),
+        Ok(Err(e)) => warn!(
+            "IdP warm-up failed for issuer {} (requests will retry and surface 503 if it persists): {}",
+            issuer_url, e
+        ),
+        Err(_) => warn!(
+            "IdP warm-up timed out after {:?} for issuer {} (requests will retry and surface 503 if it persists)",
+            AUTH_WARMUP_TIMEOUT, issuer_url
+        ),
+    }
+}
+
+fn spawn_idp_refresher(validator: Arc<ResourceServerClient>, issuer_url: String) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(IDP_REFRESH_INTERVAL);
+        ticker.tick().await; // fires immediately — the warm-up just ran
+        loop {
+            ticker.tick().await;
+            warm_idp_caches(&validator, &issuer_url).await;
+        }
+    });
 }
 
 /// Middleware to validate Bearer tokens on MCP endpoints
@@ -180,14 +261,55 @@ pub async fn mcp_auth_middleware(
 
             Ok(next.run(request).await)
         }
-        Err(e) => {
-            warn!("Token validation failed: {}", e);
-            Ok(unauthorized_response(
-                auth_state.api_name.as_deref(),
-                auth_state.server_base_url.as_deref(),
-            ))
-        }
+        Err(e) => match e {
+            // Upstream IdP failure (discovery / JWKS fetch) is NOT a bad token.
+            // Surface it as 503 auth_degraded, retryable — never as a lying 401
+            // that sends the client into a re-auth loop while the IdP is down.
+            PepError::OidcDiscovery(msg) | PepError::JwksFetch(msg) => {
+                warn!(
+                    "auth_degraded: IdP lookup failed for issuer {}: {}",
+                    issuer_url, msg
+                );
+                Ok(auth_degraded_response(
+                    auth_state.api_name.as_deref(),
+                    auth_state.server_base_url.as_deref(),
+                ))
+            }
+            other => {
+                warn!("Token validation failed: {}", other);
+                Ok(unauthorized_response(
+                    auth_state.api_name.as_deref(),
+                    auth_state.server_base_url.as_deref(),
+                ))
+            }
+        },
     }
+}
+
+/// Retryable 503 for upstream auth (IdP) degradation — the caller's token was
+/// never judged; the identity provider could not be reached. Carries the same
+/// RFC 9728 WWW-Authenticate hint as the 401 so clients can still discover the
+/// authorization server.
+pub fn auth_degraded_response(api_name: Option<&str>, server_base_url: Option<&str>) -> Response {
+    let mut response = StatusCode::SERVICE_UNAVAILABLE.into_response();
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, header::HeaderValue::from_static("5"));
+    if let Some(www) = unauthorized_response(api_name, server_base_url)
+        .headers()
+        .get(header::WWW_AUTHENTICATE)
+        .cloned()
+    {
+        response.headers_mut().insert(header::WWW_AUTHENTICATE, www);
+    }
+    *response.body_mut() = axum::body::Body::from(
+        serde_json::json!({
+            "error": "auth_degraded",
+            "message": "identity provider unavailable; retry later",
+        })
+        .to_string(),
+    );
+    response
 }
 
 /// Check if endpoint should be public (no auth required) - single-config mode
