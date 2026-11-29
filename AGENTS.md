@@ -108,7 +108,7 @@ See `SPLIT_SERVICES_ARCHITECTURE.md` for detailed deployment architecture.
 **Phase 1 (Build-time)**: CLI generates config from OpenAPI
 - Parses OpenAPI spec
 - Detects environment variables (patterns like `${VAR_NAME}`)
-- Classifies parameters as `server` (auto-filled from env) vs `user` (exposed in tool schema)
+- Classifies parameters as `server` (auto-filled from env) vs `user` (exposed in tool schema). `server` is reserved for credential names — exactly a bare stem (`key`, `token`, `secret`, `auth`, `authorization`) or ending with a compound one (`api_key`, `access_token`, `client_secret`, ...) — or an explicit `${VAR_NAME}` default; never a free substring, so `Idempotency-Key`, `idempotency_key`, `author`, `max_tokens` and `next_page_token` stay caller inputs (a substring match hid and dropped them: the backend's idempotency guard was unreachable through aether, with a WARN per call)
 - Generates `enhanced_tools` section with complete metadata
 - Produces runtime-ready YAML config
 
@@ -239,7 +239,7 @@ AETHER_LOG_LEVEL=debug
      --base-url "https://api.example.com"
    ```
 
-3. **Set environment variables** for server-managed params (check generated config for `env_var` fields)
+3. **Set environment variables** for server-managed params (check generated config for `env_var` fields; a `server` parameter without an `env_var` is skipped with a WARN on every call — wire it, or make it a `${VAR}` default)
 
 4. **Test with multi-config mode**:
    ```bash

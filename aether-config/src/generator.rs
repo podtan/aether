@@ -197,7 +197,51 @@ fn analyze_parameters(params: &[Parameter]) -> Result<Vec<ParameterInfo>> {
     Ok(parameter_infos)
 }
 
-/// Determine if a parameter should be provided by user or server
+/// Bare credential stems: server-provided only when the parameter name IS the
+/// stem, never when it merely contains it (`author`, `max_tokens`,
+/// `sort_key` are caller inputs).
+const BARE_CREDENTIAL_STEMS: [&str; 7] = [
+    "key",
+    "token",
+    "secret",
+    "auth",
+    "authorization",
+    "apikey",
+    "scproductid",
+];
+
+/// Compound credential names: server-provided when the parameter name ends
+/// with one of them (`X-Api-Key`, `openai_api_key`, `Access-Token`).
+const COMPOUND_CREDENTIAL_NAMES: [&str; 13] = [
+    "api_key",
+    "apikey",
+    "sc_api_key",
+    "sc_product_id",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "api_token",
+    "auth_token",
+    "bearer_token",
+    "client_secret",
+    "secret_key",
+    "private_key",
+];
+
+/// Determine if a parameter should be provided by user or server.
+///
+/// A parameter is server-provided only on an explicit or unambiguous
+/// credential name. A free substring match (`key`, `token`, `auth`) used to
+/// reclassify caller inputs such as `Idempotency-Key`, `idempotency_key`,
+/// `author`, `max_tokens` or `next_page_token` as server parameters: hidden
+/// from the tool schema and never sent, with a WARN on every call — the
+/// silent-drop class. The rule:
+///
+/// 1. a `${VAR}` default in the schema → server, filled from `VAR`;
+/// 2. the lowercased name (`-` read as `_`) is exactly a bare credential
+///    stem, or ends with a compound credential name → server (env var wired
+///    by the deploy config);
+/// 3. everything else → user.
 fn determine_parameter_source(param: &Parameter) -> (ParameterSource, Option<String>) {
     // Check if parameter has a default value that looks like an environment variable
     if let Some(default) = param.schema.get("default").and_then(|v| v.as_str()) {
@@ -216,27 +260,112 @@ fn determine_parameter_source(param: &Parameter) -> (ParameterSource, Option<Str
         }
     }
 
-    // Check common server-provided parameter names
-    let server_param_patterns = [
-        "api_key",
-        "apikey",
-        "token",
-        "key",
-        "secret",
-        "auth",
-        "sc_product_id",
-        "scproductid",
-        "sc_api_key",
-        "scapikey",
-    ];
-
-    let param_name_lower = param.name.to_lowercase();
-    for pattern in &server_param_patterns {
-        if param_name_lower.contains(pattern) {
-            return (ParameterSource::Server, None);
-        }
+    // Credential names: exact for bare stems, suffix for compounds
+    let name = param.name.to_lowercase().replace('-', "_");
+    if BARE_CREDENTIAL_STEMS.contains(&name.as_str())
+        || COMPOUND_CREDENTIAL_NAMES
+            .iter()
+            .any(|compound| name.ends_with(compound))
+    {
+        return (ParameterSource::Server, None);
     }
 
     // Default to user-provided for all other parameters
     (ParameterSource::User, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn param(name: &str, param_type: &str, schema: Value) -> Parameter {
+        Parameter {
+            name: name.to_string(),
+            param_type: param_type.to_string(),
+            required: false,
+            schema,
+        }
+    }
+
+    #[test]
+    fn caller_inputs_that_merely_contain_a_credential_stem_stay_user_parameters() {
+        for (name, param_type) in [
+            ("Idempotency-Key", "header"),
+            ("idempotency_key", "body"),
+            ("author", "body"),
+            ("author_id", "query"),
+            ("max_tokens", "body"),
+            ("next_page_token", "query"),
+            ("page_token", "query"),
+            ("sort_key", "query"),
+            ("primary_key", "body"),
+            ("token_count", "body"),
+        ] {
+            assert_eq!(
+                determine_parameter_source(&param(name, param_type, json!({}))),
+                (ParameterSource::User, None),
+                "{name} must stay a caller input"
+            );
+        }
+    }
+
+    #[test]
+    fn credential_names_are_server_parameters() {
+        for name in [
+            "key",
+            "token",
+            "secret",
+            "auth",
+            "Authorization",
+            "authorization",
+            "apikey",
+            "scproductid",
+            "api_key",
+            "X-Api-Key",
+            "openai_api_key",
+            "sc_api_key",
+            "scapikey",
+            "sc_product_id",
+            "access_token",
+            "Access-Token",
+            "refresh_token",
+            "id_token",
+            "api_token",
+            "auth_token",
+            "bearer_token",
+            "client_secret",
+            "secret_key",
+            "private_key",
+        ] {
+            assert_eq!(
+                determine_parameter_source(&param(name, "header", json!({}))),
+                (ParameterSource::Server, None),
+                "{name} must be server-provided"
+            );
+        }
+    }
+
+    #[test]
+    fn env_var_default_is_an_explicit_server_parameter() {
+        let explicit = param(
+            "signature",
+            "header",
+            json!({"type": "string", "default": "${THING_SIGNATURE}"}),
+        );
+        assert_eq!(
+            determine_parameter_source(&explicit),
+            (ParameterSource::Server, Some("THING_SIGNATURE".to_string()))
+        );
+
+        let with_enum = param(
+            "mode",
+            "query",
+            json!({"type": "string", "default": "${THING_MODE}", "enum": ["${THING_MODE}", "plain"]}),
+        );
+        assert_eq!(
+            determine_parameter_source(&with_enum),
+            (ParameterSource::Server, Some("THING_MODE".to_string()))
+        );
+    }
 }
