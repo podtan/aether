@@ -86,7 +86,7 @@ impl OidcValidator {
 
         debug!("Discovering OIDC metadata from: {}", discovery_url);
 
-        let client = reqwest::Client::new();
+        let client = crate::idp_http_client()?;
         let response = client
             .get(&discovery_url)
             .send()
@@ -132,7 +132,7 @@ impl OidcValidator {
         debug!("Validating Bearer token via userinfo endpoint");
 
         // Call userinfo endpoint with Bearer token
-        let client = reqwest::Client::new();
+        let client = crate::idp_http_client()?;
         let response = client
             .get(&metadata.userinfo_endpoint)
             .bearer_auth(token)

@@ -986,8 +986,13 @@ async fn auth_callback_with_client(
                         );
 
                         // Perform token exchange with PKCE
-                        match exchange_token_with_pkce(oidc_client, &callback.code, &code_verifier)
-                            .await
+                        match exchange_token_with_pkce(
+                            oidc_client,
+                            &callback.code,
+                            &code_verifier,
+                            &app_state.auth.http,
+                        )
+                        .await
                         {
                             Ok(user_info) => {
                                 // Store user info in session

@@ -1,5 +1,6 @@
 //! Authentication handling for Aether
 
+pub mod idp;
 pub mod oidc;
 
 use aether_core::{
@@ -11,6 +12,11 @@ use tracing::{debug, warn};
 
 // Re-export OIDC types for convenience
 pub use oidc::{OidcValidator, UserClaims};
+
+// The bounded IdP client every aether-made IdP round-trip builds from
+pub use idp::{
+    idp_http_client, idp_http_client_with, IDP_BACKSTOP_TIMEOUT, IDP_CONNECT_TIMEOUT, IDP_TIMEOUT,
+};
 
 /// Authentication processor for applying auth to HTTP requests
 pub struct AuthProcessor;

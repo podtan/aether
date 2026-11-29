@@ -107,6 +107,13 @@ pub struct AuthState {
     /// groups` set) so configured and default deployments request the same
     /// consent set.
     pub oidc_scope: String,
+    /// The bounded client the web login's request-path IdP legs ride — the PKCE
+    /// code exchange and the userinfo fetch — built once per process (one
+    /// connection pool) with the platform-default budgets
+    /// (`aether_auth::IDP_CONNECT_TIMEOUT` / `IDP_TIMEOUT`), so a slow or
+    /// black-holed IdP fails inside the budget instead of hanging the callback.
+    /// Boot-time discovery is fenced by `aether_auth::IDP_BACKSTOP_TIMEOUT`.
+    pub http: reqwest::Client,
 }
 
 impl AuthState {
@@ -119,6 +126,9 @@ impl AuthState {
             .as_ref()
             .map(|c| c.local_dev_mode)
             .unwrap_or(false);
+
+        // Built once, shared by every IdP leg below (connection pool reuse).
+        let http = aether_auth::idp_http_client()?;
 
         let oidc_client = if let Some(config) = oidc_config {
             if !in_dev_mode {
@@ -136,21 +146,44 @@ impl AuthState {
             oidc_scope: oidc_config
                 .map(|c| c.scope.clone())
                 .unwrap_or_else(|| "openid profile email groups".to_string()),
+            http,
         })
     }
 
     async fn create_oidc_client(config: &OidcConfig) -> Result<DiscoveredClient> {
         info!("Creating OIDC client for issuer: {}", config.issuer_url);
 
-        let client = DiscoveredClient::discover(
-            config.client_id.clone(),
-            config.client_secret.clone(),
-            Some(config.redirect_url.clone()),
-            Url::parse(&config.issuer_url)?,
+        // The `openid` crate builds its own client inside `discover` (on a
+        // different reqwest major — no injection point for ours), so this
+        // boot-time leg — two IdP fetches, discovery document + JWKS — is
+        // bounded from the outside by the backstop derived from the same
+        // budget: a slow or black-holed IdP fails boot loud inside the budget
+        // instead of hanging it. The discovered client's own HTTP client is
+        // never used for a request by this crate; the exchange and userinfo
+        // legs ride `AuthState::http`.
+        match tokio::time::timeout(
+            aether_auth::IDP_BACKSTOP_TIMEOUT,
+            DiscoveredClient::discover(
+                config.client_id.clone(),
+                config.client_secret.clone(),
+                Some(config.redirect_url.clone()),
+                Url::parse(&config.issuer_url)?,
+            ),
         )
-        .await?;
-
-        Ok(client)
+        .await
+        {
+            Ok(Ok(client)) => Ok(client),
+            Ok(Err(e)) => Err(anyhow::anyhow!(
+                "OIDC discovery for {} failed: {}",
+                config.issuer_url,
+                e
+            )),
+            Err(_) => Err(anyhow::anyhow!(
+                "OIDC discovery for {} exceeded the {:?} backstop",
+                config.issuer_url,
+                aether_auth::IDP_BACKSTOP_TIMEOUT
+            )),
+        }
     }
 
     pub fn is_dev_mode(&self) -> bool {
@@ -275,8 +308,13 @@ async fn oidc_callback(
                         debug!("OAuth state verified, exchanging code for token with PKCE");
 
                         // Perform token exchange with PKCE
-                        match exchange_token_with_pkce(oidc_client, &callback.code, &code_verifier)
-                            .await
+                        match exchange_token_with_pkce(
+                            oidc_client,
+                            &callback.code,
+                            &code_verifier,
+                            &app_state.auth.http,
+                        )
+                        .await
                         {
                             Ok(user_info) => {
                                 // Store user info in session
@@ -327,11 +365,16 @@ async fn oidc_callback(
     redirect_to_path("/login?error=callback_failed")
 }
 
-/// Exchange authorization code for tokens using PKCE
+/// Exchange authorization code for tokens using PKCE.
+///
+/// `http` is the caller's bounded IdP client (`AuthState::http`): both the
+/// token-endpoint POST and the userinfo GET ride it, so neither can hang on a
+/// slow or black-holed IdP.
 pub async fn exchange_token_with_pkce(
     oidc_client: &DiscoveredClient,
     code: &str,
     code_verifier: &str,
+    http: &reqwest::Client,
 ) -> Result<UserInfo> {
     // Build the request manually since we need to add PKCE
     let token_endpoint = &oidc_client.config().token_endpoint;
@@ -350,10 +393,7 @@ pub async fn exchange_token_with_pkce(
 
     debug!("Making PKCE token request to: {}", token_endpoint);
 
-    // Use the same HTTP client that openid crate would use
-    let client = reqwest::Client::new();
-
-    let response = client
+    let response = http
         .post(token_endpoint.as_str())
         .form(&form_params)
         .send()
@@ -390,7 +430,7 @@ pub async fn exchange_token_with_pkce(
     let userinfo_endpoint = userinfo_endpoint.as_ref().unwrap();
     debug!("Getting user info from: {}", userinfo_endpoint);
 
-    let userinfo_response = client
+    let userinfo_response = http
         .get(userinfo_endpoint.as_str())
         .bearer_auth(access_token)
         .send()

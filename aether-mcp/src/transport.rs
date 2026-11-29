@@ -1575,7 +1575,18 @@ pub async fn handle_multi_oauth_token(
         api_name, facade.token_endpoint
     );
 
-    let client = reqwest::Client::new();
+    // Bounded IdP client (platform-default budgets) — a slow or black-holed IdP
+    // fails inside the budget instead of hanging the token proxy.
+    let client = match aether_auth::idp_http_client() {
+        Ok(client) => client,
+        Err(e) => {
+            error!(
+                "OAuth facade: failed to build the bounded IdP client for API {}: {}",
+                api_name, e
+            );
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+    };
 
     match client
         .post(&facade.token_endpoint)
@@ -1926,7 +1937,18 @@ pub async fn handle_dedicated_oauth_token(
         facade.token_endpoint
     );
 
-    let client = reqwest::Client::new();
+    // Bounded IdP client (platform-default budgets) — a slow or black-holed IdP
+    // fails inside the budget instead of hanging the token proxy.
+    let client = match aether_auth::idp_http_client() {
+        Ok(client) => client,
+        Err(e) => {
+            error!(
+                "OAuth facade (dedicated port): failed to build the bounded IdP client for API {}: {}",
+                state.api_name, e
+            );
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+    };
 
     match client
         .post(&facade.token_endpoint)

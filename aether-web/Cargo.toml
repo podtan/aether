@@ -27,6 +27,7 @@ chrono = { version = "0.4", features = ["serde"] }
 askama = "0.12"
 aether-config = { path = "../aether-config" }
 aether-core = { path = "../aether-core" }
+aether-auth = { path = "../aether-auth" }
 clap = { workspace = true }
 
 # OIDC authentication dependencies
@@ -39,3 +40,7 @@ rand = "0.8"
 reqwest = { workspace = true }
 tower-sessions = "0.14"
 toml = "0.8"
+
+[dev-dependencies]
+wiremock = "0.6"
+serde_json = { workspace = true }

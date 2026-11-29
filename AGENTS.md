@@ -272,6 +272,10 @@ at startup (bounded, never blocking boot on an IdP outage), shared process-wide
 per issuer, and re-warmed just past PEP's 1 h cache expiry — a slow identity
 provider therefore never lands its round-trip latency on a user request. Every
 IdP fetch PEP makes is bounded by its default client (5 s connect / 15 s total).
+Every IdP round-trip aether makes itself — the web login's discovery, PKCE code
+exchange and userinfo fetch, and the OAuth facade's token proxy — rides one
+bounded client (`aether_auth::idp_http_client`, the same 5 s / 15 s budgets), so
+the hang class cannot re-enter through a bare `reqwest::Client::new()`.
 
 Responses a client must distinguish:
 

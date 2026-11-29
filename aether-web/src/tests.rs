@@ -555,3 +555,117 @@ async fn test_logout_clears_session() {
 
     println!("✅ Logout test passed: POST /auth/logout -> 302 to /login");
 }
+
+// --- Bounded IdP client on the web login (pep 0.5.22/0.5.23 hang class) -----
+//
+// `exchange_token_with_pkce` takes the caller's bounded client; these pin the
+// call site itself: a black-holed token endpoint errors inside the budget
+// instead of hanging the callback, and a healthy IdP round-trips under the
+// shipped default budgets.
+
+use std::time::{Duration, Instant};
+
+use wiremock::{
+    matchers::{method, path},
+    Mock, MockServer, ResponseTemplate,
+};
+
+/// A discovered client pointing at the mock IdP, built through the crate's own
+/// discovery path (discovery document + an empty JWKS), so the test exercises
+/// the same `DiscoveredClient` shape production carries.
+async fn discovered_client_at(idp: &MockServer) -> openid::DiscoveredClient {
+    Mock::given(method("GET"))
+        .and(path("/.well-known/openid-configuration"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "issuer": idp.uri(),
+            "authorization_endpoint": format!("{}/authorize", idp.uri()),
+            "token_endpoint": format!("{}/token", idp.uri()),
+            "userinfo_endpoint": format!("{}/userinfo", idp.uri()),
+            "jwks_uri": format!("{}/jwks", idp.uri()),
+            "response_types_supported": ["code"],
+            "subject_types_supported": ["public"],
+            "id_token_signing_alg_values_supported": ["RS256"],
+        })))
+        .mount(idp)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/jwks"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"keys": []})))
+        .mount(idp)
+        .await;
+
+    openid::DiscoveredClient::discover(
+        "test_client".to_string(),
+        "test_secret".to_string(),
+        Some("http://localhost/callback".to_string()),
+        url::Url::parse(&idp.uri()).expect("mock uri parses"),
+    )
+    .await
+    .expect("discovery against the mock IdP")
+}
+
+#[tokio::test]
+async fn pkce_exchange_fails_inside_the_budget_against_a_black_holed_idp() {
+    let idp = MockServer::start().await;
+    // The IdP accepts the connection and never answers (far beyond any budget).
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(30)))
+        .expect(1)
+        .mount(&idp)
+        .await;
+
+    let http =
+        aether_auth::idp_http_client_with(Duration::from_secs(1), Duration::from_millis(300))
+            .expect("client builds");
+    let client = discovered_client_at(&idp).await;
+
+    let started = Instant::now();
+    let result = crate::auth::exchange_token_with_pkce(&client, "code", "verifier", &http).await;
+
+    assert!(
+        result.is_err(),
+        "a black-holed token endpoint must not answer"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "the exchange must fail inside the budget, took {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn pkce_exchange_round_trips_against_a_healthy_idp_under_the_default_budget() {
+    let idp = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "access-token",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+        })))
+        .expect(1)
+        .mount(&idp)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/userinfo"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "sub": "user-1",
+            "email": "user@example.com",
+            "name": "Example User",
+        })))
+        .expect(1)
+        .mount(&idp)
+        .await;
+
+    let http = aether_auth::idp_http_client().expect("default client builds");
+    let client = discovered_client_at(&idp).await;
+
+    let user_info = crate::auth::exchange_token_with_pkce(&client, "code", "verifier", &http)
+        .await
+        .expect("healthy IdP completes the exchange");
+
+    assert_eq!(user_info.sub, "user-1");
+    assert_eq!(user_info.email, "user@example.com");
+    assert_eq!(user_info.name, "Example User");
+}
