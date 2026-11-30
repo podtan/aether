@@ -81,7 +81,7 @@ This is a Cargo workspace with 7 crates organized by responsibility:
 - **aether-core**: Shared types, traits, error handling. Foundation for all other crates.
 - **aether-config**: Configuration management (YAML/TOML), OpenAPI spec processing, enhanced tools generation.
 - **aether-auth**: Authentication handling (Bearer, API key, Basic auth, custom headers).
-- **aether-api**: HTTP client for making authenticated API requests.
+- **aether-api**: HTTP client for making authenticated API requests. Exactly one request per tool call, never retried. A transport failure reaches the caller as `API error: Request failed: [class: connect|timeout|request] <reqwest>: <cause chain>` (same shape on a body-read failure) — the class tag and the source chain are deliberate: a backend blip (connect refused / reset / closed-before-complete / timeout) must be attributable from the wire, not by reading this crate.
 - **aether-mcp**: MCP server implementation, protocol handling, transport layers (stdio/SSE).
 - **aether-bin**: Main MCP service binary with single/multi-config modes.
 - **aether-web**: Standalone web UI with OIDC authentication and MCP client integration.

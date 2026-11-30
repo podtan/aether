@@ -12,6 +12,40 @@ use std::collections::HashMap;
 use std::time::Duration;
 use tracing::{debug, error, info, warn};
 
+/// Describe a transport-layer `reqwest::Error` so a caller can CLASSIFY the
+/// failure from the wire. The reqwest `Display` alone is cause-less —
+/// "error sending request for url (…)" — so every seat that hit a backend
+/// blip saw one string for connect-refused, reset, closed-before-complete
+/// and timeout alike, and could only attribute it by reading this crate.
+/// Fail loud means saying what happened: a class tag built from the reqwest
+/// kind flags, then the full source chain. Nothing here retries — aether
+/// sends exactly one request per tool call.
+pub(crate) fn describe_transport_error(e: &reqwest::Error) -> String {
+    let mut classes = Vec::new();
+    if e.is_connect() {
+        classes.push("connect");
+    }
+    if e.is_timeout() {
+        classes.push("timeout");
+    }
+    if e.is_request() {
+        classes.push("request");
+    }
+    if e.is_body() {
+        classes.push("body");
+    }
+    if e.is_decode() {
+        classes.push("decode");
+    }
+    let mut chain = vec![e.to_string()];
+    let mut source = std::error::Error::source(e);
+    while let Some(cause) = source {
+        chain.push(cause.to_string());
+        source = cause.source();
+    }
+    format!("[class: {}] {}", classes.join("|"), chain.join(": "))
+}
+
 /// API client for making HTTP requests
 pub struct ApiClient {
     client: Client,
@@ -63,10 +97,9 @@ impl ApiClient {
         }
 
         // Execute the request
-        let response = request
-            .send()
-            .await
-            .map_err(|e| AetherError::Api(format!("Request failed: {}", e)))?;
+        let response = request.send().await.map_err(|e| {
+            AetherError::Api(format!("Request failed: {}", describe_transport_error(&e)))
+        })?;
 
         // Process the response
         self.process_response(response).await
@@ -406,10 +439,12 @@ impl ApiClient {
         let is_error = !status.is_success();
 
         // Get response body
-        let body_text = response
-            .text()
-            .await
-            .map_err(|e| AetherError::Api(format!("Failed to read response body: {}", e)))?;
+        let body_text = response.text().await.map_err(|e| {
+            AetherError::Api(format!(
+                "Failed to read response body: {}",
+                describe_transport_error(&e)
+            ))
+        })?;
 
         // Try to parse as JSON, fall back to string
         let content = if body_text.is_empty() {
@@ -624,6 +659,87 @@ mod instance_header_tests {
         assert_eq!(
             values[0].to_str().expect("utf-8 header value"),
             "mount-instance"
+        );
+    }
+}
+
+#[cfg(test)]
+mod transport_error_tests {
+    use super::*;
+    use aether_config::openapi::Operation;
+    use std::net::TcpListener;
+
+    fn get_root() -> Operation {
+        Operation {
+            operation_id: "probe".to_string(),
+            path: "/".to_string(),
+            method: "GET".to_string(),
+            summary: String::new(),
+            description: String::new(),
+            parameters: vec![],
+        }
+    }
+
+    async fn execute_against(base_url: String) -> AetherError {
+        let client = ApiClient::new(base_url, Some(Duration::from_secs(5))).expect("client");
+        client
+            .execute_operation(&get_root(), &HashMap::new(), None, None, None)
+            .await
+            .expect_err("a transport failure is expected")
+    }
+
+    /// Connect-refused: nothing listens on the port. The caller must see the
+    /// `connect` class and the OS cause in the same text — the pre-fix message
+    /// was a cause-less "error sending request for url (…)".
+    #[tokio::test]
+    async fn connect_refused_names_class_and_cause() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        drop(listener);
+
+        let text = execute_against(format!("http://127.0.0.1:{port}"))
+            .await
+            .to_string();
+
+        assert!(text.contains("[class: connect"), "no class tag: {text}");
+        assert!(
+            text.to_lowercase().contains("refused"),
+            "no OS cause: {text}"
+        );
+    }
+
+    /// Closed-before-complete: a listener that accepts and drops the socket
+    /// without answering — the stale-keep-alive shape. The caller must see the
+    /// `request` class and a cause naming the closed connection, so the next
+    /// occurrence is attributable from the wire instead of by reading this crate.
+    #[tokio::test]
+    async fn closed_before_response_names_class_and_cause() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let port = listener.local_addr().expect("addr").port();
+        let closer = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(8);
+            while std::time::Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((socket, _)) => drop(socket),
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let text = execute_against(format!("http://127.0.0.1:{port}"))
+            .await
+            .to_string();
+        closer.join().expect("closer thread");
+
+        assert!(text.contains("[class: request"), "no class tag: {text}");
+        let lower = text.to_lowercase();
+        assert!(
+            lower.contains("closed") || lower.contains("reset") || lower.contains("incomplete"),
+            "cause chain missing: {text}"
         );
     }
 }
