@@ -3,22 +3,22 @@
 //! Supports both stdio and HTTP SSE (Server-Sent Events) transports
 
 use crate::{multi_server::MultiConfigServer, protocol::McpRequest, McpServer};
-use aether_config::generator;
+use aether_config::{generator, OidcConfig};
 use aether_web::WebState;
 use anyhow;
 use axum::{
     extract::{Path as AxumPath, Query, State},
-    http::StatusCode,
+    http::{header, StatusCode},
     response::{
         sse::{Event, KeepAlive, Sse},
-        IntoResponse,
+        IntoResponse, Response,
     },
     routing::{get, post},
     Json, Router,
 };
 use serde::Deserialize;
 use serde_json::Value;
-use std::{collections::HashMap, convert::Infallible, net::SocketAddr, sync::Arc};
+use std::{collections::HashMap, convert::Infallible, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::sync::{mpsc, RwLock};
 use tokio_stream::StreamExt;
 use tower::ServiceBuilder;
@@ -720,8 +720,13 @@ impl MultiConfigTransport {
             }
         }
 
-        // Load per-API OAuth facades
-        let mut oauth_facades = HashMap::new();
+        // Load per-API OAuth facades into ONE map shared by the multi state and
+        // every dedicated listener — and writable for the process lifetime: a
+        // facade whose issuer discovery failed at boot is re-attempted in the
+        // background and inserted when it builds, so a transient IdP blip at
+        // the restart instant cannot leave an API without its OAuth facade
+        // until the next restart.
+        let oauth_facades: FacadeMap = Arc::new(RwLock::new(HashMap::new()));
         for api_name in &apis {
             if let Some(server) = self.multi_server.get_server(api_name).await {
                 let config = server.get_config().await;
@@ -729,10 +734,18 @@ impl MultiConfigTransport {
                     match OAuthFacade::from_oidc_config(oidc_config).await {
                         Ok(facade) => {
                             info!("Enabled OAuth facade for API: {}", api_name);
-                            oauth_facades.insert(api_name.clone(), facade);
+                            oauth_facades.write().await.insert(api_name.clone(), facade);
                         }
                         Err(e) => {
-                            warn!("Failed to create OAuth facade for API {}: {}", api_name, e);
+                            warn!(
+                                "Failed to create OAuth facade for API {} (retrying in the background; its OAuth routes answer 503 until it builds): {}",
+                                api_name, e
+                            );
+                            spawn_facade_retry(
+                                api_name.clone(),
+                                oidc_config.clone(),
+                                oauth_facades.clone(),
+                            );
                         }
                     }
                 }
@@ -744,7 +757,7 @@ impl MultiConfigTransport {
             sse_state: SseState::new(),
             web_state: self.web_state.clone(),
             auth_configs: Arc::new(RwLock::new(auth_configs.clone())),
-            oauth_facades: Arc::new(RwLock::new(oauth_facades.clone())),
+            oauth_facades: oauth_facades.clone(),
             server_base_url: format!("http://{}", self.bind_addr),
         };
 
@@ -784,7 +797,7 @@ impl MultiConfigTransport {
                 sse_state: SseState::new(),
                 api_name: api_name.clone(),
                 auth_config: auth_configs.get(&api_name).cloned(),
-                oauth_facade: oauth_facades.get(&api_name).cloned(),
+                oauth_facades: oauth_facades.clone(),
                 dedicated_port_url: public_url,
             };
 
@@ -954,6 +967,113 @@ impl OAuthFacade {
     }
 }
 
+/// Process-lifetime map of per-API OAuth facades, shared by the multi state,
+/// every dedicated listener and the background retry. Writable on purpose:
+/// `spawn_facade_retry` inserts a facade here once its discovery succeeds.
+pub type FacadeMap = Arc<RwLock<HashMap<String, OAuthFacade>>>;
+
+/// Background re-attempt cadence for a facade whose issuer discovery failed at
+/// boot: 5 s, doubling, capped at 5 min. Covers an IdP path blip at the restart
+/// instant (observed live: ~2 min, the IdP answering again well inside the
+/// first few attempts) without hammering a misconfigured issuer.
+const FACADE_RETRY_INITIAL: Duration = Duration::from_secs(5);
+const FACADE_RETRY_MAX: Duration = Duration::from_secs(300);
+
+/// Re-attempt, in the background, a facade whose boot-time discovery failed,
+/// until it builds.
+///
+/// The boot-time build is ONE bounded discovery GET. Without this task a
+/// transient IdP blip at the restart instant left the API without its OAuth
+/// facade for the whole process lifetime — authorize/token/metadata answered
+/// "No OAuth facade configured" (a lying 404: the API IS configured) until the
+/// next restart. Bounded client, capped backoff, loud on every failed attempt,
+/// inserted into the shared map on success.
+pub fn spawn_facade_retry(api_name: String, oidc_config: OidcConfig, facades: FacadeMap) {
+    spawn_facade_retry_with(
+        api_name,
+        oidc_config,
+        facades,
+        FACADE_RETRY_INITIAL,
+        FACADE_RETRY_MAX,
+    );
+}
+
+/// `spawn_facade_retry` with explicit delays (tests use short ones).
+pub fn spawn_facade_retry_with(
+    api_name: String,
+    oidc_config: OidcConfig,
+    facades: FacadeMap,
+    initial: Duration,
+    max: Duration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut delay = initial;
+        let mut attempt = 1u32;
+        loop {
+            tokio::time::sleep(delay).await;
+            attempt += 1;
+            match OAuthFacade::from_oidc_config(&oidc_config).await {
+                Ok(facade) => {
+                    info!(
+                        "Enabled OAuth facade for API: {} (attempt {}, after a failed boot discovery)",
+                        api_name, attempt
+                    );
+                    facades.write().await.insert(api_name, facade);
+                    return;
+                }
+                Err(e) => {
+                    warn!(
+                        "OAuth facade for API {} not built yet (attempt {}): {} — retrying in {:?}",
+                        api_name, attempt, e, delay
+                    );
+                    delay = (delay * 2).min(max);
+                }
+            }
+        }
+    })
+}
+
+/// Whether `api_name` is configured for OIDC — i.e. an OAuth facade is
+/// expected for it (as opposed to an API that simply has none).
+async fn oidc_configured_for(multi_server: &MultiConfigServer, api_name: &str) -> bool {
+    match multi_server.get_server(api_name).await {
+        Some(server) => server.get_config().await.oidc.is_some(),
+        None => false,
+    }
+}
+
+/// Response for an OAuth facade route when the API has no facade in the map.
+/// Two truths, two codes (fail-loud law):
+///
+/// - OIDC is configured but the facade has not built yet (boot discovery
+///   failed; the background retry is running) → `503` + `Retry-After`,
+///   retryable. A 404 here would be a lying absence: the API IS configured.
+/// - No OIDC config → `404`, honestly: there is no OAuth facade for this API.
+pub fn facade_missing_response(api_name: &str, oidc_configured: bool) -> Response {
+    if oidc_configured {
+        warn!(
+            "OAuth facade for API {} is not ready (issuer discovery failed at boot; retrying in the background) — answering 503",
+            api_name
+        );
+        let mut response = StatusCode::SERVICE_UNAVAILABLE.into_response();
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, header::HeaderValue::from_static("5"));
+        *response.body_mut() = axum::body::Body::from(
+            serde_json::json!({
+                "error": "oauth_facade_unavailable",
+                "message": "oauth facade not ready: issuer discovery failed at boot and is being retried; retry later",
+                "retryable": true,
+            })
+            .to_string(),
+        );
+        response
+    } else {
+        warn!("No OAuth facade configured for API: {}", api_name);
+        StatusCode::NOT_FOUND.into_response()
+    }
+}
+
 /// State for dedicated API listener (single API on dedicated port)
 #[derive(Clone)]
 pub struct DedicatedApiState {
@@ -961,8 +1081,17 @@ pub struct DedicatedApiState {
     pub sse_state: Arc<SseState>,
     pub api_name: String,
     pub auth_config: Option<crate::middleware::AuthMiddlewareState>,
-    pub oauth_facade: Option<OAuthFacade>,
+    /// Shared with the multi state and the background facade retry — read per
+    /// request so a facade that builds late is served without a restart.
+    pub oauth_facades: FacadeMap,
     pub dedicated_port_url: String,
+}
+
+impl DedicatedApiState {
+    /// This API's OAuth facade, if it has built.
+    pub async fn oauth_facade(&self) -> Option<OAuthFacade> {
+        self.oauth_facades.read().await.get(&self.api_name).cloned()
+    }
 }
 
 /// Create router for dedicated API port with root-level endpoints
@@ -1529,8 +1658,10 @@ pub async fn handle_multi_oauth_authorize(
     let facade = match app_state.get_oauth_facade(&api_name).await {
         Some(f) => f,
         None => {
-            warn!("No OAuth facade configured for API: {}", api_name);
-            return StatusCode::NOT_FOUND.into_response();
+            return facade_missing_response(
+                &api_name,
+                oidc_configured_for(&app_state.multi_server, &api_name).await,
+            )
         }
     };
 
@@ -1565,8 +1696,10 @@ pub async fn handle_multi_oauth_token(
     let facade = match app_state.get_oauth_facade(&api_name).await {
         Some(f) => f,
         None => {
-            warn!("No OAuth facade configured for API: {}", api_name);
-            return StatusCode::NOT_FOUND.into_response();
+            return facade_missing_response(
+                &api_name,
+                oidc_configured_for(&app_state.multi_server, &api_name).await,
+            )
         }
     };
 
@@ -1890,11 +2023,13 @@ pub async fn handle_dedicated_oauth_authorize(
     State(state): State<DedicatedApiState>,
     Query(params): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
-    let facade = match &state.oauth_facade {
+    let facade = match state.oauth_facade().await {
         Some(f) => f,
         None => {
-            warn!("No OAuth facade configured for API: {}", state.api_name);
-            return StatusCode::NOT_FOUND.into_response();
+            return facade_missing_response(
+                &state.api_name,
+                oidc_configured_for(&state.multi_server, &state.api_name).await,
+            )
         }
     };
 
@@ -1924,11 +2059,13 @@ pub async fn handle_dedicated_oauth_token(
     body: String,
 ) -> impl IntoResponse {
     // Get OAuth facade for this API
-    let facade = match &state.oauth_facade {
+    let facade = match state.oauth_facade().await {
         Some(f) => f,
         None => {
-            warn!("No OAuth facade configured for API: {}", state.api_name);
-            return StatusCode::NOT_FOUND.into_response();
+            return facade_missing_response(
+                &state.api_name,
+                oidc_configured_for(&state.multi_server, &state.api_name).await,
+            )
         }
     };
 
@@ -2037,18 +2174,20 @@ pub async fn handle_dedicated_prm(State(state): State<DedicatedApiState>) -> imp
 pub async fn handle_dedicated_oauth_metadata(
     State(state): State<DedicatedApiState>,
 ) -> impl IntoResponse {
-    let issuer_url = match &state.oauth_facade {
-        Some(f) => &f.issuer_url,
+    let issuer_url = match state.oauth_facade().await {
+        Some(f) => f.issuer_url,
         None => {
-            warn!("No OAuth facade configured for API: {}", state.api_name);
-            return StatusCode::NOT_FOUND.into_response();
+            return facade_missing_response(
+                &state.api_name,
+                oidc_configured_for(&state.multi_server, &state.api_name).await,
+            )
         }
     };
 
     if let Some(auth_config) = &state.auth_config {
         match auth_config
             .validator
-            .get_discovery_document_raw(issuer_url)
+            .get_discovery_document_raw(&issuer_url)
             .await
         {
             Ok(raw_json) => (

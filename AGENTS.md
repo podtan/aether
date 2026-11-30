@@ -276,6 +276,10 @@ Every IdP round-trip aether makes itself — the web login's discovery, PKCE cod
 exchange and userinfo fetch, and the OAuth facade's token proxy — rides one
 bounded client (`aether_auth::idp_http_client`, the same 5 s / 15 s budgets), so
 the hang class cannot re-enter through a bare `reqwest::Client::new()`.
+An OAuth facade whose issuer discovery fails at boot is not abandoned: it is
+re-attempted in the background (5 s, doubling, capped at 5 min) and served the
+moment it builds, so an IdP blip at the restart instant never costs an API its
+OAuth facade until the next restart.
 
 Responses a client must distinguish:
 
@@ -283,6 +287,10 @@ Responses a client must distinguish:
   validation. Re-authenticating is the right reaction.
 - `503` `{"error":"auth_degraded"}` + `Retry-After` — the issuer could not be
   reached; the token was never judged. Retry later; do NOT start an auth flow.
+- `503` `{"error":"oauth_facade_unavailable"}` + `Retry-After` — on the OAuth
+  facade routes (`/authorize`, `/token`, `/.well-known/oauth-authorization-server`):
+  OIDC is configured but the facade has not built yet. Retry later. A `404`
+  there means the API has no OIDC config at all.
 
 ## Testing
 
