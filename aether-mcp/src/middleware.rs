@@ -180,9 +180,13 @@ pub async fn mcp_auth_middleware(
                 None => {
                     warn!("Invalid Authorization header format (expected 'Bearer <token>')");
                     if auth_state.config.require_auth {
+                        // A malformed header is a client FORMAT fault, not a dead
+                        // credential: a fresh token sent the same way fails the same
+                        // way — no re-mint signal.
                         return Ok(unauthorized_response(
                             auth_state.api_name.as_deref(),
                             auth_state.server_base_url.as_deref(),
+                            false,
                         ));
                     } else {
                         // Auth not required, allow request without token
@@ -195,9 +199,13 @@ pub async fn mcp_auth_middleware(
             debug!("No Authorization header present");
             if auth_state.config.require_auth {
                 warn!("Missing Authorization header, rejecting request");
+                // No credential presented at all = the caller has nothing valid
+                // to send: the same class as pep's AuthenticationRequired — the
+                // one case where obtaining a credential is exactly the cure.
                 return Ok(unauthorized_response(
                     auth_state.api_name.as_deref(),
                     auth_state.server_base_url.as_deref(),
+                    true,
                 ));
             } else {
                 // Auth not required, allow request
@@ -291,27 +299,64 @@ pub async fn mcp_auth_middleware(
                     auth_state.server_base_url.as_deref(),
                 ))
             }
+            // Every remaining PEP failure is a 401 — but ONLY the token-invalidity
+            // subset carries RFC 6750 `error="invalid_token"`. That code is a
+            // re-mint signal for the client leg of the re-mint-on-401 contract:
+            // it must fire for a dead/swept/expired bearer and
+            // NEVER for a deny or an infra fault — a client minting on a deny is
+            // the client-side twin of PERMISSION-DENIAL-IS-TERMINAL.
             other => {
-                warn!("Token validation failed: {}", other);
+                let token_invalid = caller_token_invalid(&other);
+                if token_invalid {
+                    warn!("Token validation failed: {}", other);
+                } else {
+                    warn!(
+                        "Authorization denied (401 without a re-mint signal): {}",
+                        other
+                    );
+                }
                 Ok(unauthorized_response(
                     auth_state.api_name.as_deref(),
                     auth_state.server_base_url.as_deref(),
+                    token_invalid,
                 ))
             }
         },
     }
 }
 
+/// Whether a PEP failure means the CALLER's bearer is dead — expired, revoked,
+/// swept by the IdP's orphan-session churn, malformed, or rejected at userinfo
+/// (`AuthDegraded { retryable: false }` = the userinfo-4xx invalid_token class) —
+/// or absent (`AuthenticationRequired`). Only this subset may carry the RFC 6750
+/// `error="invalid_token"` re-mint signal: a fresh credential from the client
+/// is exactly what would succeed. Every other 401 (authorization denial, config
+/// fault, transport fault, token-refresh failure on OUR side, internal error) is
+/// served WITHOUT the code so a client keyed on it never mints on a permission
+/// denial. The IdP-down class never reaches here — it is the retryable 503 arm.
+pub fn caller_token_invalid(err: &PepError) -> bool {
+    matches!(
+        err,
+        PepError::JwtValidation(_)
+            | PepError::AuthenticationRequired
+            | PepError::AuthDegraded {
+                retryable: false,
+                ..
+            }
+    )
+}
+
 /// Retryable 503 for upstream auth (IdP) degradation — the caller's token was
 /// never judged; the identity provider could not be reached. Carries the same
 /// RFC 9728 WWW-Authenticate hint as the 401 so clients can still discover the
-/// authorization server.
+/// authorization server — but NEVER `error="invalid_token"`: a 503 is "retry
+/// later", not "re-mint" (the re-mint-on-401 contract).
 pub fn auth_degraded_response(api_name: Option<&str>, server_base_url: Option<&str>) -> Response {
     let mut response = StatusCode::SERVICE_UNAVAILABLE.into_response();
     response
         .headers_mut()
         .insert(header::RETRY_AFTER, header::HeaderValue::from_static("5"));
-    if let Some(www) = unauthorized_response(api_name, server_base_url)
+    if let Some(www) = unauthorized_response(api_name, server_base_url, false)
         .headers()
         .get(header::WWW_AUTHENTICATE)
         .cloned()
@@ -338,12 +383,21 @@ fn is_public_endpoint_single(path: &str) -> bool {
         || path == "/.well-known/oauth-protected-resource"
 }
 
-/// Error response with WWW-Authenticate header (RFC 6750 + RFC 9728)
-pub fn unauthorized_response(api_name: Option<&str>, server_base_url: Option<&str>) -> Response {
+/// Error response with WWW-Authenticate header (RFC 6750 + RFC 9728).
+///
+/// `token_invalid` keys the RFC 6750 error code: `error="invalid_token"` is
+/// emitted ONLY when the caller's bearer is dead (see [`caller_token_invalid`])
+/// — in every configured mode, never as a blanket label on a deny. The realm and
+/// `resource_metadata` discovery hint are carried in all cases.
+pub fn unauthorized_response(
+    api_name: Option<&str>,
+    server_base_url: Option<&str>,
+    token_invalid: bool,
+) -> Response {
     let mut response = StatusCode::UNAUTHORIZED.into_response();
 
     // Build WWW-Authenticate header with resource_metadata per RFC 9728
-    let www_authenticate = if let (Some(name), Some(base_url)) = (api_name, server_base_url) {
+    let mut www_authenticate = if let (Some(name), Some(base_url)) = (api_name, server_base_url) {
         // Per-API mode: include resource_metadata pointing to PRM endpoint
         let resource_metadata = format!(
             "{}/{}/.well-known/oauth-protected-resource",
@@ -366,8 +420,11 @@ pub fn unauthorized_response(api_name: Option<&str>, server_base_url: Option<&st
         )
     } else {
         // Fallback without resource_metadata (shouldn't happen in normal operation)
-        r#"Bearer realm="aether-mcp", error="invalid_token""#.to_string()
+        r#"Bearer realm="aether-mcp""#.to_string()
     };
+    if token_invalid {
+        www_authenticate.push_str(r#", error="invalid_token""#);
+    }
 
     response
         .headers_mut()
@@ -499,4 +556,133 @@ fn is_public_endpoint_dedicated(path: &str) -> bool {
         || path == "/authorize"
         || path == "/token"
         || path.starts_with("/.well-known/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every PEP failure class, classified. The re-mint signal is KEYED to the
+    /// token-invalidity subset — exactly three variants — and never blanket.
+    #[test]
+    fn caller_token_invalid_is_keyed_to_the_token_invalidity_subset() {
+        let ser = serde_json::from_str::<()>("x").unwrap_err();
+        let io = std::io::Error::other("x");
+        let http = reqwest::Proxy::http("not a url")
+            .expect_err("a proxy URL this malformed must be rejected");
+        let internal = anyhow::anyhow!("x");
+        let cases: Vec<(PepError, bool)> = vec![
+            // — the keyed subset: a fresh credential from the client succeeds —
+            (PepError::JwtValidation("expired".into()), true),
+            (PepError::AuthenticationRequired, true),
+            (
+                PepError::AuthDegraded {
+                    detail: "userinfo returned HTTP 400 … invalid_token".into(),
+                    retryable: false,
+                },
+                true,
+            ),
+            // — denials and faults: NO re-mint signal —
+            (
+                PepError::AuthDegraded {
+                    detail: "userinfo returned HTTP 503".into(),
+                    retryable: true,
+                },
+                false,
+            ),
+            (PepError::AuthorizationFailed("no group".into()), false),
+            (PepError::Config("x".into()), false),
+            (PepError::BadRequest("x".into()), false),
+            (PepError::Serialization(ser), false),
+            (PepError::Io(io), false),
+            (PepError::Http(http), false),
+            (
+                PepError::TokenRefreshFailed {
+                    status: 400,
+                    detail: "invalid_grant".into(),
+                },
+                false,
+            ),
+            (PepError::Userinfo("x".into()), false),
+            (PepError::OidcDiscovery("x".into()), false),
+            (PepError::JwksFetch("x".into()), false),
+            (PepError::Internal(internal), false),
+        ];
+        for (err, expected) in cases {
+            assert_eq!(caller_token_invalid(&err), expected, "misclassified: {err}");
+        }
+    }
+
+    fn www(resp: &Response) -> String {
+        resp.headers()
+            .get(header::WWW_AUTHENTICATE)
+            .expect("WWW-Authenticate present")
+            .to_str()
+            .unwrap()
+            .to_string()
+    }
+
+    /// The 401 carries `error="invalid_token"` ONLY when keyed; realm and the
+    /// resource_metadata discovery hint ride in every mode regardless.
+    #[test]
+    fn unauthorized_response_carries_invalid_token_only_when_keyed() {
+        let shapes = [
+            (Some("api"), Some("https://example.com/")),
+            (None, Some("https://example.com/")),
+            (None, None),
+        ];
+        for (api, base) in shapes {
+            let keyed = unauthorized_response(api, base, true);
+            assert_eq!(keyed.status(), StatusCode::UNAUTHORIZED);
+            let h = www(&keyed);
+            assert!(h.contains(r#"realm="aether-mcp""#), "{h}");
+            assert!(h.contains(r#"error="invalid_token""#), "{h}");
+            assert_eq!(h.matches("error=").count(), 1, "{h}");
+
+            let plain = unauthorized_response(api, base, false);
+            assert_eq!(plain.status(), StatusCode::UNAUTHORIZED);
+            let h = www(&plain);
+            assert!(h.contains(r#"realm="aether-mcp""#), "{h}");
+            assert!(
+                !h.contains("error="),
+                "a deny must not carry a re-mint signal: {h}"
+            );
+        }
+        // resource_metadata is present whenever a base URL is configured
+        assert!(www(&unauthorized_response(
+            Some("api"),
+            Some("https://example.com"),
+            true
+        ))
+        .contains(
+            r#"resource_metadata="https://example.com/api/.well-known/oauth-protected-resource""#
+        ));
+        assert!(www(&unauthorized_response(
+            None,
+            Some("https://example.com"),
+            true
+        ))
+        .contains(
+            r#"resource_metadata="https://example.com/.well-known/oauth-protected-resource""#
+        ));
+    }
+
+    /// The 503 auth_degraded arm is "retry later", NEVER "re-mint": no
+    /// `error="invalid_token"` in any mode, Retry-After always.
+    #[test]
+    fn auth_degraded_response_never_carries_invalid_token() {
+        let shapes = [
+            (Some("api"), Some("https://example.com/")),
+            (None, Some("https://example.com/")),
+            (None, None),
+        ];
+        for (api, base) in shapes {
+            let resp = auth_degraded_response(api, base);
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(resp.headers().get(header::RETRY_AFTER).unwrap(), "5");
+            let h = www(&resp);
+            assert!(h.contains(r#"realm="aether-mcp""#), "{h}");
+            assert!(!h.contains("invalid_token"), "{h}");
+        }
+    }
 }

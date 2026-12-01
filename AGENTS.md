@@ -283,8 +283,14 @@ OAuth facade until the next restart.
 
 Responses a client must distinguish:
 
-- `401` + `WWW-Authenticate` — the token is missing, malformed, or fails
-  validation. Re-authenticating is the right reaction.
+- `401` + `WWW-Authenticate` — the request is not authorized. The challenge
+  carries `error="invalid_token"` (RFC 6750 §3) ONLY when the bearer itself is
+  dead — expired, revoked or swept at the issuer, malformed, or absent — the
+  machine-readable "obtain a fresh token and retry once" signal for a client
+  that holds a credential provider (the re-mint-on-401 contract). A 401
+  without the code is not a dead bearer (an authorization denial, or a header
+  format fault): a client must not mint on it. aether itself never re-mints
+  the caller's bearer — the request path forwards it verbatim.
 - `503` `{"error":"auth_degraded"}` + `Retry-After` — the issuer could not be
   reached; the token was never judged. Retry later; do NOT start an auth flow.
 - `503` `{"error":"oauth_facade_unavailable"}` + `Retry-After` — on the OAuth
