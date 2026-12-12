@@ -21,10 +21,16 @@ pub mod openapi;
 /// limit named in the error. The alternative — a body that vanishes in the
 /// transport and surfaces as a misleading downstream symptom ("Required body
 /// parameter 'title' not provided" for a body that never arrived) — is the
-/// silent-loss class this constant exists to make impossible. The default
-/// sits above the largest bodies proven to pass end-to-end and below the
-/// smallest observed to be dropped; deployments tune it with `max_body_bytes`.
-pub const DEFAULT_MAX_BODY_BYTES: usize = 32 * 1024;
+/// silent-loss class this contract exists to make impossible.
+///
+/// The default is a SAFETY BOUND, not a discovered transport limit: a
+/// size-ladder probe through the bridge found no deterministic threshold (46 KB
+/// bodies land; the observed drops were a transient window, which the
+/// arguments leg of the contract now reports loud). The bound therefore sits
+/// far above every legitimate tool-call body and below the framework's own
+/// bare 413 (2 MiB), so this contract always names the size and the limit
+/// first; deployments tune it with `max_body_bytes`.
+pub const DEFAULT_MAX_BODY_BYTES: usize = 1024 * 1024;
 
 /// Serde default for [`AetherConfig::max_body_bytes`].
 pub fn default_max_body_bytes() -> usize {

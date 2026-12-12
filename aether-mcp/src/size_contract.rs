@@ -7,6 +7,14 @@
 //! wears the costume of a caller error is the worst failure shape a bridge
 //! can have: the caller "fixes" the wrong thing.
 //!
+//! A size-ladder probe through the bridge later found no deterministic size
+//! threshold — 46 KB bodies land; the observed drops were a transient window
+//! in which whole large-argument objects vanished while a 100-byte control
+//! passed. The limit here is therefore a safety bound, and the arguments leg
+//! is the one that makes that transient class loud: it tells the caller
+//! nothing was sent and the loss happened before the bridge, so the right
+//! reaction is a retry of the same payload, not a hunt for a missing field.
+//!
 //! The law: a body that is over the limit, truncated in transport, or not a
 //! valid JSON-RPC message is rejected with the received size AND the limit
 //! named — never dropped, never reported as a downstream symptom. The

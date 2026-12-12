@@ -903,29 +903,50 @@ mod size_contract_tests {
         );
     }
 
-    /// The default is the config default; a deployment raises it with the knob.
+    /// The default is the config default — a SAFETY BOUND, not a transport
+    /// threshold: the size-ladder probe through the bridge found no
+    /// deterministic limit (46 KB bodies land; the drops were a transient
+    /// window), so the ladder's top rung must pass the default untouched, and
+    /// only a pathological body is refused — with the default named.
     #[test]
-    fn default_limit_is_the_config_default_and_is_tunable() {
+    fn default_is_a_safety_bound_that_the_ladder_top_rung_passes() {
         let client = ApiClient::new("http://127.0.0.1:1".to_string(), None).expect("client");
         assert_eq!(
             client.max_body_bytes(),
             aether_config::DEFAULT_MAX_BODY_BYTES
         );
         let op = create_operation();
-        // 40 KB of content: over the default…
-        let over = client
-            .build_request(&op, &params_with(40 * 1024))
-            .expect_err("over the default limit");
+        // The largest specimen size on record — proven to land through the bridge.
+        let request = client
+            .build_request(&op, &params_with(46 * 1024))
+            .expect("a 46 KB body passes the default untouched")
+            .build()
+            .expect("build");
+        let sent = request
+            .body()
+            .and_then(|b| b.as_bytes())
+            .expect("in-memory body");
         assert!(
-            over.to_string()
-                .contains(&format!("{} bytes", aether_config::DEFAULT_MAX_BODY_BYTES)),
-            "default limit not named: {over}"
+            sent.len() > 46 * 1024,
+            "the body that would be sent is whole"
         );
-        // …and accepted once the deployment raises the knob.
-        let raised = ApiClient::new("http://127.0.0.1:1".to_string(), None)
+        // A pathological body is refused with the default named…
+        let err = client
+            .build_request(&op, &params_with(aether_config::DEFAULT_MAX_BODY_BYTES + 1))
+            .expect_err("a body over the default is refused");
+        assert!(
+            err.to_string()
+                .contains(&format!("{} bytes", aether_config::DEFAULT_MAX_BODY_BYTES)),
+            "default limit not named: {err}"
+        );
+        // …and a deployment can tune the knob down to a real policy limit.
+        let strict = ApiClient::new("http://127.0.0.1:1".to_string(), None)
             .expect("client")
-            .with_max_body_bytes(64 * 1024);
-        assert!(raised.build_request(&op, &params_with(40 * 1024)).is_ok());
+            .with_max_body_bytes(32 * 1024);
+        assert!(
+            strict.build_request(&op, &params_with(46 * 1024)).is_err(),
+            "a tuned-down knob refuses the 46 KB body loud"
+        );
     }
 
     /// Bodies under the limit are untouched by the contract.

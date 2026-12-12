@@ -314,9 +314,11 @@ Responses a client must distinguish:
   here. The same contract guards the upstream leg: a JSON body over
   `max_body_bytes` is refused before it is sent, size and limit named.
 
-Both legs of the size contract share one knob, `max_body_bytes` (default 32
-KiB); the OpenAPI upload, config, OAuth and health routes are not guarded by
-it.
+Both legs of the size contract share one knob, `max_body_bytes` (default
+1 MiB — a safety bound, not a transport threshold: a size-ladder probe through
+the bridge found no deterministic limit, 46 KB creates land, and the observed
+drops were a transient window, which the EMPTY ARGUMENTS leg reports loud);
+the OpenAPI upload, config, OAuth and health routes are not guarded by it.
 
 ## Testing
 

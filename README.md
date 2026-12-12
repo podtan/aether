@@ -86,8 +86,11 @@ server:
 # with the actual size AND the limit named in the error — inbound on the MCP
 # message routes, and upstream on the JSON body the bridge forwards. It is
 # never dropped silently and never reported as a misleading missing-field
-# error. Default 32768.
-max_body_bytes: 32768
+# error. Default 1048576 (1 MiB) — a safety bound, not a transport threshold:
+# a probe through the bridge found no deterministic size limit (46 KB creates
+# land); the observed drops were a transient window, which the EMPTY ARGUMENTS
+# error reports loud.
+max_body_bytes: 1048576
 ```
 
 ### API Configuration
