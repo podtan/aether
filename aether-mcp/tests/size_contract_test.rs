@@ -1,0 +1,271 @@
+//! End-to-end regression for the fail-loud size contract.
+//!
+//! The defect class pinned here: a large create body vanished in the MCP
+//! transport, and the only symptom the caller saw was the bridge's own
+//! `Required body parameter 'title' not provided` — a body that never arrived
+//! reported as a field that was missing. The contract makes that shape
+//! impossible: an over-limit body is refused with the size AND the limit
+//! named; a call that arrives with EMPTY arguments for a tool that requires
+//! arguments is reported as exactly that; nothing is ever sent on the
+//! caller's behalf in either case.
+//!
+//! Hermetic: the backend is a wiremock server on localhost; the bridge is the
+//! real binary spawned with a generated config whose `max_body_bytes` is small
+//! enough to exercise the boundary quickly. The positive case proves the
+//! other direction — a create within the limit reaches the backend intact.
+
+use anyhow::Result;
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use tokio::process::Command;
+use wiremock::{matchers, Mock, MockServer, ResponseTemplate};
+
+const AETHER_BIN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../target/debug/aether");
+const LIMIT: usize = 2048;
+
+struct KillOnDrop(tokio::process::Child);
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.start_kill();
+    }
+}
+
+async fn free_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    listener.local_addr().expect("addr").port()
+}
+
+/// One create tool with a required `content` body parameter, backed by the
+/// mock; the contract's limit set low for a fast boundary.
+fn write_config(mock: &MockServer, port: u16) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("aether-size-contract-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let path = dir.join("config.yaml");
+    let yaml = format!(
+        r#"
+server:
+  host: 127.0.0.1
+  port: {port}
+  log_level: info
+max_body_bytes: {LIMIT}
+enhanced_tools:
+  notes_create:
+    name: notes_create
+    description: Create a note
+    api_name: notes
+    operation_id: createNote
+    path: /notes
+    method: POST
+    parameters:
+    - name: content
+      param_type: body
+      required: true
+      schema:
+        type: string
+      source: user
+      env_var: null
+      description: null
+    auth_spec: null
+apis:
+  notes:
+    base_url: '{uri}'
+    openapi_spec: ''
+    timeout: 30
+    authentication: null
+"#,
+        port = port,
+        LIMIT = LIMIT,
+        uri = mock.uri()
+    );
+    std::fs::write(&path, yaml).expect("write config");
+    path
+}
+
+async fn spawn_bridge(config: &PathBuf, port: u16) -> KillOnDrop {
+    let child = KillOnDrop(
+        Command::new(AETHER_BIN)
+            .arg("--config")
+            .arg(config)
+            // The binary's CLI defaults win over the config's server section;
+            // bind explicitly so parallel test binaries never share a port.
+            .arg("--host")
+            .arg("127.0.0.1")
+            .arg("--port")
+            .arg(port.to_string())
+            .spawn()
+            .expect("spawn aether"),
+    );
+    let http = reqwest::Client::new();
+    for _ in 0..100 {
+        if http
+            .get(format!("http://127.0.0.1:{port}/health"))
+            .send()
+            .await
+            .map(|r| r.status().is_success())
+            .unwrap_or(false)
+        {
+            return child;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("spawned aether did not come up on :{port}");
+}
+
+async fn call_tool(
+    http: &reqwest::Client,
+    port: u16,
+    params: Value,
+) -> (reqwest::StatusCode, Value) {
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params});
+    let resp = http
+        .post(format!("http://127.0.0.1:{port}/message"))
+        .json(&body)
+        .send()
+        .await
+        .expect("send");
+    let status = resp.status();
+    let text = resp.text().await.expect("response body");
+    let envelope: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({"raw": text}));
+    (status, envelope)
+}
+
+async fn backend_requests(mock: &MockServer) -> Vec<wiremock::Request> {
+    mock.received_requests().await.expect("request recording")
+}
+
+/// Leg 1 — inbound over-limit: refused with 413, the size and the limit
+/// named, and nothing reaches the backend.
+#[tokio::test]
+async fn over_limit_create_is_refused_loud_and_never_reaches_the_backend() -> Result<()> {
+    let mock = MockServer::start().await;
+    let port = free_port().await;
+    let config = write_config(&mock, port);
+    let _child = spawn_bridge(&config, port).await;
+    let http = reqwest::Client::new();
+
+    let (status, envelope) = call_tool(
+        &http,
+        port,
+        json!({"name": "notes_create", "arguments": {"content": "x".repeat(4000)}}),
+    )
+    .await;
+
+    assert_eq!(status, reqwest::StatusCode::PAYLOAD_TOO_LARGE, "{envelope}");
+    let error = &envelope["error"];
+    assert_eq!(error["code"], -32600, "{envelope}");
+    assert_eq!(error["data"]["limit_bytes"], LIMIT as u64, "{envelope}");
+    assert!(
+        error["data"]["received_bytes"].as_u64().unwrap() > LIMIT as u64,
+        "the received size must be named: {envelope}"
+    );
+    let message = error["message"].as_str().unwrap_or_default();
+    assert!(message.contains("SIZE CONTRACT"), "{message}");
+    assert!(message.contains("NOT executed"), "{message}");
+    assert!(message.contains("max_body_bytes"), "{message}");
+    assert!(
+        !message.contains("not provided"),
+        "the misleading symptom must be gone: {message}"
+    );
+    assert!(
+        backend_requests(&mock).await.is_empty(),
+        "an over-limit call must never reach the backend"
+    );
+    Ok(())
+}
+
+/// Leg 2 — empty arguments, both spellings (`{}` and the field omitted):
+/// reported as EMPTY ARGUMENTS with the required names, never as a missing
+/// field; nothing reaches the backend.
+#[tokio::test]
+async fn empty_arguments_are_reported_as_empty_never_as_a_missing_field() -> Result<()> {
+    let mock = MockServer::start().await;
+    let port = free_port().await;
+    let config = write_config(&mock, port);
+    let _child = spawn_bridge(&config, port).await;
+    let http = reqwest::Client::new();
+
+    for params in [
+        json!({"name": "notes_create", "arguments": {}}),
+        json!({"name": "notes_create"}),
+    ] {
+        let (status, envelope) = call_tool(&http, port, params.clone()).await;
+        assert_eq!(status, reqwest::StatusCode::OK, "{envelope}");
+        let message = envelope["error"]["message"].as_str().unwrap_or_default();
+        // The envelope prefixes every MCP-layer error with its class; the
+        // contract's text follows it verbatim.
+        assert!(
+            message.contains(
+                "EMPTY ARGUMENTS: tools/call 'notes_create' arrived with an EMPTY arguments map"
+            ),
+            "params {params}: reported as {message:?}"
+        );
+        assert!(
+            message.contains("0 keys"),
+            "the key count must be named: {message}"
+        );
+        assert!(message.contains("notes_create"), "{message}");
+        assert!(
+            message.contains("requires 1 argument(s): content"),
+            "{message}"
+        );
+        assert!(message.contains("dropped BEFORE the bridge"), "{message}");
+        assert!(
+            !message.contains("Required body parameter"),
+            "the misleading symptom must be gone: {message}"
+        );
+    }
+    assert!(
+        backend_requests(&mock).await.is_empty(),
+        "an empty-arguments call must never reach the backend"
+    );
+    Ok(())
+}
+
+/// Leg 3 — the positive direction: a create within the limit reaches the
+/// backend byte-for-byte, and its answer comes back as a tool result.
+#[tokio::test]
+async fn create_within_the_limit_reaches_the_backend_intact() -> Result<()> {
+    let mock = MockServer::start().await;
+    Mock::given(matchers::method("POST"))
+        .and(matchers::path("/notes"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id": 7})))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    let port = free_port().await;
+    let config = write_config(&mock, port);
+    let _child = spawn_bridge(&config, port).await;
+    let http = reqwest::Client::new();
+
+    let content = "x".repeat(1500);
+    let (status, envelope) = call_tool(
+        &http,
+        port,
+        json!({"name": "notes_create", "arguments": {"content": content}}),
+    )
+    .await;
+
+    assert_eq!(status, reqwest::StatusCode::OK, "{envelope}");
+    assert!(
+        envelope.get("error").is_none(),
+        "a within-limit create is not an error: {envelope}"
+    );
+    let text = envelope["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        text.contains("\"status\": 201"),
+        "the backend's answer must come back: {text}"
+    );
+
+    let requests = backend_requests(&mock).await;
+    assert_eq!(requests.len(), 1, "exactly one backend call");
+    let sent: Value = serde_json::from_slice(&requests[0].body).expect("backend body is JSON");
+    assert_eq!(
+        sent["content"].as_str().map(str::len),
+        Some(1500),
+        "the body must arrive intact"
+    );
+    assert_eq!(sent["content"].as_str(), Some(content.as_str()));
+    Ok(())
+}

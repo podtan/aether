@@ -13,6 +13,24 @@ pub mod directory;
 pub mod generator;
 pub mod openapi;
 
+/// Fail-loud size contract — the largest request body, in bytes, the bridge
+/// (a) accepts inbound on its MCP message endpoints and (b) forwards upstream
+/// as a JSON request body.
+///
+/// The law: a body over the limit is REJECTED with the actual size AND the
+/// limit named in the error. The alternative — a body that vanishes in the
+/// transport and surfaces as a misleading downstream symptom ("Required body
+/// parameter 'title' not provided" for a body that never arrived) — is the
+/// silent-loss class this constant exists to make impossible. The default
+/// sits above the largest bodies proven to pass end-to-end and below the
+/// smallest observed to be dropped; deployments tune it with `max_body_bytes`.
+pub const DEFAULT_MAX_BODY_BYTES: usize = 32 * 1024;
+
+/// Serde default for [`AetherConfig::max_body_bytes`].
+pub fn default_max_body_bytes() -> usize {
+    DEFAULT_MAX_BODY_BYTES
+}
+
 /// Main configuration structure
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AetherConfig {
@@ -36,6 +54,12 @@ pub struct AetherConfig {
     pub pinned_tools: Vec<String>,
     #[serde(default)]
     pub prm: Option<PrmConfig>,
+    /// Fail-loud size contract: bodies larger than this (bytes) are rejected
+    /// with the size and the limit named — inbound on the MCP message
+    /// endpoints and upstream on the JSON request body. See
+    /// [`DEFAULT_MAX_BODY_BYTES`].
+    #[serde(default = "default_max_body_bytes")]
+    pub max_body_bytes: usize,
 }
 
 /// Server configuration
@@ -358,6 +382,13 @@ impl AetherConfig {
 
     /// Validate configuration
     pub fn validate(&self) -> Result<()> {
+        if self.max_body_bytes == 0 {
+            return Err(AetherError::Configuration(
+                "max_body_bytes must be greater than 0 (the fail-loud size contract needs a limit to name)"
+                    .to_string(),
+            ));
+        }
+
         // Only validate server config if present (optional in multi-config mode)
         if let Some(server) = &self.server {
             if server.host.is_empty() {
@@ -417,6 +448,7 @@ impl AetherConfig {
             mcp_auth: None,
             pinned_tools: Vec::new(),
             prm: None,
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
         }
     }
 

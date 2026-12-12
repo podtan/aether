@@ -81,6 +81,13 @@ server:
   host: "127.0.0.1"        # Server bind address
   port: 8080               # Server port
   log_level: "info"        # Log level (trace, debug, info, warn, error)
+
+# Fail-loud size contract (bytes). A request body larger than this is rejected
+# with the actual size AND the limit named in the error — inbound on the MCP
+# message routes, and upstream on the JSON body the bridge forwards. It is
+# never dropped silently and never reported as a misleading missing-field
+# error. Default 32768.
+max_body_bytes: 32768
 ```
 
 ### API Configuration

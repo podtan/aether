@@ -315,6 +315,7 @@ async fn test_mcp_protocol_implementation() -> Result<()> {
         enhanced_tools: std::collections::HashMap::new(),
         pinned_tools: Vec::new(),
         prm: None,
+        max_body_bytes: aether_config::DEFAULT_MAX_BODY_BYTES,
         oidc: None,
         session: None,
         dev: None,

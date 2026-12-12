@@ -50,6 +50,10 @@ pub(crate) fn describe_transport_error(e: &reqwest::Error) -> String {
 pub struct ApiClient {
     client: Client,
     base_url: String,
+    /// Fail-loud size contract for the upstream JSON request body: a body
+    /// larger than this is rejected before it is sent, with the size and the
+    /// limit named. `build_request` is the enforcement point.
+    max_body_bytes: usize,
 }
 
 impl ApiClient {
@@ -60,7 +64,22 @@ impl ApiClient {
             .build()
             .map_err(|e| AetherError::Api(format!("Failed to create HTTP client: {}", e)))?;
 
-        Ok(Self { client, base_url })
+        Ok(Self {
+            client,
+            base_url,
+            max_body_bytes: aether_config::DEFAULT_MAX_BODY_BYTES,
+        })
+    }
+
+    /// Set the upstream JSON-body limit (bytes) of the fail-loud size contract.
+    pub fn with_max_body_bytes(mut self, max_body_bytes: usize) -> Self {
+        self.max_body_bytes = max_body_bytes;
+        self
+    }
+
+    /// The upstream JSON-body limit currently in force.
+    pub fn max_body_bytes(&self) -> usize {
+        self.max_body_bytes
     }
 
     /// Execute an API call based on operation and parameters
@@ -169,7 +188,36 @@ impl ApiClient {
             }
 
             if !body_json.is_empty() {
-                request = request.json(&Value::Object(body_json));
+                // FAIL-LOUD SIZE CONTRACT: measure the serialized body BEFORE it is
+                // sent. A body over the limit is rejected here with the size and
+                // the limit named. The alternative is a transport-layer drop that
+                // surfaces as a misleading downstream symptom — the caller is
+                // told a field is missing when in fact the whole body was too
+                // large. Silence of that shape must be impossible.
+                let body = Value::Object(body_json);
+                let body_bytes = serde_json::to_vec(&body).map_err(|e| {
+                    AetherError::Api(format!(
+                        "Cannot serialize request body for operation '{}': {}",
+                        operation.operation_id, e
+                    ))
+                })?;
+                if body_bytes.len() > self.max_body_bytes {
+                    error!(
+                        "❌ SIZE CONTRACT: operation '{}' body is {} bytes, over the limit of {} bytes — NOT sent",
+                        operation.operation_id,
+                        body_bytes.len(),
+                        self.max_body_bytes
+                    );
+                    return Err(AetherError::Api(format!(
+                        "SIZE CONTRACT: the request body for operation '{}' is {} bytes, over the bridge limit of {} bytes (config: max_body_bytes). The request was NOT sent — split the content into smaller calls or raise the limit.",
+                        operation.operation_id,
+                        body_bytes.len(),
+                        self.max_body_bytes
+                    )));
+                }
+                request = request
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .body(body_bytes);
             }
         }
 
@@ -740,6 +788,173 @@ mod transport_error_tests {
         assert!(
             lower.contains("closed") || lower.contains("reset") || lower.contains("incomplete"),
             "cause chain missing: {text}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod size_contract_tests {
+    use super::*;
+
+    fn create_operation() -> Operation {
+        Operation {
+            operation_id: "createNote".to_string(),
+            path: "/notes".to_string(),
+            method: "POST".to_string(),
+            summary: "Create a note".to_string(),
+            description: String::new(),
+            parameters: vec![Parameter {
+                name: "content".to_string(),
+                param_type: "body".to_string(),
+                required: true,
+                schema: serde_json::json!({"type": "string"}),
+            }],
+        }
+    }
+
+    fn params_with(content_len: usize) -> HashMap<String, Value> {
+        let mut p = HashMap::new();
+        p.insert(
+            "content".to_string(),
+            Value::String("x".repeat(content_len)),
+        );
+        p
+    }
+
+    /// The exact serialized length the contract measures for a given content size.
+    fn body_len_for(content_len: usize) -> usize {
+        let mut m = serde_json::Map::new();
+        m.insert(
+            "content".to_string(),
+            Value::String("x".repeat(content_len)),
+        );
+        serde_json::to_vec(&Value::Object(m))
+            .expect("serialize")
+            .len()
+    }
+
+    /// The defect class: a large body used to leave the bridge and vanish; the
+    /// caller then saw a misleading missing-field symptom. Now the bridge
+    /// measures before it sends and refuses loud — size AND limit named.
+    #[test]
+    fn over_limit_body_is_rejected_with_size_and_limit_named() {
+        let client = ApiClient::new("http://127.0.0.1:1".to_string(), None)
+            .expect("client")
+            .with_max_body_bytes(1000);
+        let op = create_operation();
+        let err = client
+            .build_request(&op, &params_with(2000))
+            .expect_err("over-limit body must be rejected before send");
+        let text = err.to_string();
+        let exact = body_len_for(2000);
+        assert!(
+            text.contains(&format!("{} bytes", exact)),
+            "size not named: {text}"
+        );
+        assert!(text.contains("1000 bytes"), "limit not named: {text}");
+        assert!(
+            text.contains("NOT sent"),
+            "must state the request was not sent: {text}"
+        );
+        assert!(text.contains("createNote"), "operation not named: {text}");
+        assert!(
+            text.contains("max_body_bytes"),
+            "config knob not named: {text}"
+        );
+    }
+
+    /// The boundary is exact: a body AT the limit passes, one byte more is refused.
+    #[test]
+    fn body_at_exactly_the_limit_passes_and_one_byte_more_is_refused() {
+        let op = create_operation();
+        let exact = body_len_for(1000);
+
+        let at_limit = ApiClient::new("http://127.0.0.1:1".to_string(), None)
+            .expect("client")
+            .with_max_body_bytes(exact);
+        let built = at_limit
+            .build_request(&op, &params_with(1000))
+            .expect("a body exactly at the limit passes");
+        let request = built.build().expect("build");
+        let body = request
+            .body()
+            .and_then(|b| b.as_bytes())
+            .expect("in-memory body");
+        assert_eq!(
+            body.len(),
+            exact,
+            "the body that would be sent is the measured one"
+        );
+
+        let one_under = ApiClient::new("http://127.0.0.1:1".to_string(), None)
+            .expect("client")
+            .with_max_body_bytes(exact - 1);
+        let err = one_under
+            .build_request(&op, &params_with(1000))
+            .expect_err("one byte over the limit is refused");
+        let text = err.to_string();
+        assert!(
+            text.contains(&format!("{} bytes", exact)),
+            "size not named: {text}"
+        );
+        assert!(
+            text.contains(&format!("{} bytes", exact - 1)),
+            "limit not named: {text}"
+        );
+    }
+
+    /// The default is the config default; a deployment raises it with the knob.
+    #[test]
+    fn default_limit_is_the_config_default_and_is_tunable() {
+        let client = ApiClient::new("http://127.0.0.1:1".to_string(), None).expect("client");
+        assert_eq!(
+            client.max_body_bytes(),
+            aether_config::DEFAULT_MAX_BODY_BYTES
+        );
+        let op = create_operation();
+        // 40 KB of content: over the default…
+        let over = client
+            .build_request(&op, &params_with(40 * 1024))
+            .expect_err("over the default limit");
+        assert!(
+            over.to_string()
+                .contains(&format!("{} bytes", aether_config::DEFAULT_MAX_BODY_BYTES)),
+            "default limit not named: {over}"
+        );
+        // …and accepted once the deployment raises the knob.
+        let raised = ApiClient::new("http://127.0.0.1:1".to_string(), None)
+            .expect("client")
+            .with_max_body_bytes(64 * 1024);
+        assert!(raised.build_request(&op, &params_with(40 * 1024)).is_ok());
+    }
+
+    /// Bodies under the limit are untouched by the contract.
+    #[test]
+    fn body_under_the_limit_passes_unchanged() {
+        let client = ApiClient::new("http://127.0.0.1:1".to_string(), None)
+            .expect("client")
+            .with_max_body_bytes(1000);
+        let op = create_operation();
+        let request = client
+            .build_request(&op, &params_with(100))
+            .expect("under-limit body passes")
+            .build()
+            .expect("build");
+        let body = request
+            .body()
+            .and_then(|b| b.as_bytes())
+            .expect("in-memory body");
+        assert_eq!(
+            body,
+            &serde_json::to_vec(&serde_json::json!({"content": "x".repeat(100)})).unwrap()
+        );
+        assert_eq!(
+            request
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json"),
+            "the explicit body keeps the JSON content type .json() used to set"
         );
     }
 }

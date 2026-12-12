@@ -27,6 +27,7 @@ pub mod middleware;
 pub mod multi_server;
 pub mod protocol;
 pub mod server;
+pub mod size_contract;
 pub mod transport;
 
 // Re-export core structures
@@ -34,6 +35,7 @@ pub use middleware::{
     mcp_auth_middleware, per_api_auth_middleware, AuthMiddlewareState, ForwardedAuth,
 };
 pub use multi_server::MultiConfigServer;
+pub use size_contract::{body_size_contract, SizeContract};
 pub use transport::{HttpSseTransport, MultiConfigTransport, StdioTransport};
 
 /// Internal tool definition with operation and API context
@@ -69,6 +71,11 @@ impl McpServer {
         self.config.read().await.clone()
     }
 
+    /// The fail-loud size contract's limit in force for this server (bytes).
+    pub async fn max_body_bytes(&self) -> usize {
+        self.config.read().await.max_body_bytes
+    }
+
     /// Reload configuration and rebuild tools
     pub async fn reload_configuration(&self) -> std::result::Result<(), AetherError> {
         info!("Reloading MCP server configuration");
@@ -83,7 +90,8 @@ impl McpServer {
 
             // Create API client
             let timeout = api_config.timeout.map(Duration::from_secs);
-            let client = ApiClient::new(api_config.base_url.clone(), timeout)?;
+            let client = ApiClient::new(api_config.base_url.clone(), timeout)?
+                .with_max_body_bytes(config.max_body_bytes);
             api_clients.insert(api_name.clone(), client);
         }
 
@@ -990,6 +998,12 @@ impl McpServer {
         let params_value = params
             .ok_or_else(|| AetherError::Mcp("Missing parameters for tools/call".to_string()))?;
 
+        // Measured BEFORE the value is consumed — the size of what actually
+        // arrived, for the fail-loud size contract's arguments leg below.
+        let received_params_bytes = serde_json::to_vec(&params_value)
+            .map(|v| v.len())
+            .unwrap_or(0);
+
         let params: CallToolParams = serde_json::from_value(params_value)
             .map_err(|e| AetherError::Mcp(format!("Invalid parameters: {}", e)))?;
 
@@ -1013,6 +1027,33 @@ impl McpServer {
         });
 
         let arguments = params.arguments.unwrap_or_default();
+
+        // FAIL-LOUD SIZE CONTRACT, arguments leg. An EMPTY arguments map for a
+        // tool that requires arguments is the signature of a body that was
+        // dropped before the bridge (the large-create class) — or of a caller
+        // that sent nothing. Either way, falling through would surface as the
+        // misleading `Required body parameter '<first>' not provided` for a
+        // body that was never built, and the caller would go looking for a
+        // field it did send. Report what actually arrived instead.
+        if arguments.is_empty() {
+            let required = self.required_argument_names(&params.name).await;
+            if !required.is_empty() {
+                warn!(
+                    "❌ EMPTY ARGUMENTS: tools/call '{}' arrived with 0 argument keys ({} bytes of params); requires [{}]",
+                    params.name,
+                    received_params_bytes,
+                    required.join(", ")
+                );
+                return Err(AetherError::Mcp(format!(
+                    "EMPTY ARGUMENTS: tools/call '{}' arrived with an EMPTY arguments map (0 keys; {} bytes of params received) but the tool requires {} argument(s): {}. If you composed arguments, they were dropped BEFORE the bridge — no request was built or sent.",
+                    params.name,
+                    received_params_bytes,
+                    required.len(),
+                    required.join(", ")
+                )));
+            }
+        }
+
         let response = self
             .call_tool(
                 &params.name,
@@ -1023,6 +1064,35 @@ impl McpServer {
             .await?;
 
         Ok(tool_response_to_mcp(response))
+    }
+
+    /// The arguments a tool REQUIRES from its caller — the empty-arguments
+    /// contract's reference list. Synthetic tools and tools without required
+    /// parameters yield an empty list and are never refused on this ground.
+    async fn required_argument_names(&self, tool_name: &str) -> Vec<String> {
+        let config = self.config.read().await;
+        if let Some(enhanced) = config.enhanced_tools.get(tool_name) {
+            return enhanced
+                .parameters
+                .iter()
+                .filter(|p| p.required && p.source == aether_core::types::ParameterSource::User)
+                .map(|p| p.name.clone())
+                .collect();
+        }
+        drop(config);
+        self.tools
+            .read()
+            .await
+            .get(tool_name)
+            .map(|def| {
+                def.operation
+                    .parameters
+                    .iter()
+                    .filter(|p| p.required)
+                    .map(|p| p.name.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Handle ping request

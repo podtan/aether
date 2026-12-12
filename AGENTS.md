@@ -297,6 +297,26 @@ Responses a client must distinguish:
   facade routes (`/authorize`, `/token`, `/.well-known/oauth-authorization-server`):
   OIDC is configured but the facade has not built yet. Retry later. A `404`
   there means the API has no OIDC config at all.
+- `413` / `400` + a JSON-RPC error envelope on the message routes (`/message`,
+  `/messages`, `/sse` POST, and their `/{api}` and `/{instance}` spellings) —
+  the fail-loud size contract. The request body was over `max_body_bytes`
+  (413), arrived shorter than its Content-Length or could not be read whole
+  (400 — a truncation in transport), or is not a JSON-RPC message (400). The
+  envelope's `error.data` carries `received_bytes`, `declared_content_length`
+  and `limit_bytes`; the message names the size AND the limit in prose. The
+  call was never executed. A large body can no longer vanish and reappear as
+  a misleading `Required body parameter '<first>' not provided`.
+- `200` + JSON-RPC error `EMPTY ARGUMENTS: …` — a `tools/call` arrived with an
+  EMPTY arguments map for a tool that requires arguments. Reported as exactly
+  that (tool, key count, bytes of params received, required names) instead of
+  the missing-field symptom; nothing was built or sent. If the caller composed
+  arguments, they were dropped before the bridge — client or transport, not
+  here. The same contract guards the upstream leg: a JSON body over
+  `max_body_bytes` is refused before it is sent, size and limit named.
+
+Both legs of the size contract share one knob, `max_body_bytes` (default 32
+KiB); the OpenAPI upload, config, OAuth and health routes are not guarded by
+it.
 
 ## Testing
 

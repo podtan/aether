@@ -162,6 +162,7 @@ pub async fn generate_config_from_openapi(
         mcp_auth: None,
         pinned_tools: Vec::new(),
         prm: None,
+        max_body_bytes: crate::DEFAULT_MAX_BODY_BYTES,
     };
 
     info!("🎉 Successfully generated Aether configuration");

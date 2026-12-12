@@ -2,7 +2,7 @@
 //!
 //! Supports both stdio and HTTP SSE (Server-Sent Events) transports
 
-use crate::{multi_server::MultiConfigServer, protocol::McpRequest, McpServer};
+use crate::{multi_server::MultiConfigServer, protocol::McpRequest, McpServer, SizeContract};
 use aether_config::{generator, OidcConfig};
 use aether_web::WebState;
 use anyhow;
@@ -84,6 +84,8 @@ impl HttpSseTransport {
             resource_tos_uri: p.resource_tos_uri.clone(),
         });
 
+        let size_contract = SizeContract::fixed(self.server.max_body_bytes().await);
+
         let app_state = AppState {
             server: self.server,
             sse_state: self.sse_state,
@@ -139,6 +141,12 @@ impl HttpSseTransport {
                     .layer(TraceLayer::new_for_http())
                     .layer(CorsLayer::permissive()),
             )
+            // Fail-loud size contract — outermost, so it measures the body exactly
+            // as it arrived, before any other layer touches it.
+            .layer(axum::middleware::from_fn_with_state(
+                size_contract,
+                crate::size_contract::body_size_contract,
+            ))
             .with_state(app_state);
 
         info!("Starting MCP HTTP SSE server on {}", self.bind_addr);
@@ -677,7 +685,16 @@ impl MultiConfigTransport {
                 ServiceBuilder::new()
                     .layer(TraceLayer::new_for_http())
                     .layer(CorsLayer::permissive()),
-            );
+            )
+            // Fail-loud size contract, outermost; the limit is resolved per
+            // request from the {api_name} segment (the config's max_body_bytes).
+            .layer(axum::middleware::from_fn_with_state(
+                SizeContract::multi(
+                    self.multi_server.clone(),
+                    aether_config::DEFAULT_MAX_BODY_BYTES,
+                ),
+                crate::size_contract::body_size_contract,
+            ));
 
         Ok(app)
     }
@@ -873,6 +890,15 @@ impl MultiConfigTransport {
                     .layer(TraceLayer::new_for_http())
                     .layer(CorsLayer::permissive()),
             )
+            // Fail-loud size contract, outermost; per-request limit from the
+            // {api_name} segment (the config's max_body_bytes).
+            .layer(axum::middleware::from_fn_with_state(
+                SizeContract::multi(
+                    self.multi_server.clone(),
+                    aether_config::DEFAULT_MAX_BODY_BYTES,
+                ),
+                crate::size_contract::body_size_contract,
+            ))
             .with_state(multi_state);
 
         info!(
@@ -1096,6 +1122,13 @@ impl DedicatedApiState {
 
 /// Create router for dedicated API port with root-level endpoints
 fn create_dedicated_api_router(state: DedicatedApiState) -> Router {
+    // Fail-loud size contract: this API's limit, read per request so a config
+    // reload that changes it takes effect without a restart.
+    let size_contract = SizeContract::dedicated(
+        state.multi_server.clone(),
+        state.api_name.clone(),
+        aether_config::DEFAULT_MAX_BODY_BYTES,
+    );
     Router::new()
         // Root-level MCP endpoints (VSCode expects these at root)
         .route("/sse", get(handle_dedicated_sse))
@@ -1135,6 +1168,11 @@ fn create_dedicated_api_router(state: DedicatedApiState) -> Router {
                 .layer(TraceLayer::new_for_http())
                 .layer(CorsLayer::permissive()),
         )
+        // Fail-loud size contract, outermost.
+        .layer(axum::middleware::from_fn_with_state(
+            size_contract,
+            crate::size_contract::body_size_contract,
+        ))
         .with_state(state)
 }
 
