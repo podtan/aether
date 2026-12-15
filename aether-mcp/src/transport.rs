@@ -444,6 +444,33 @@ pub async fn health_check(State(app_state): State<AppState>) -> Json<Value> {
         Value::Number(connection_count.into()),
     );
 
+    // Pin-resolution state of the last tools/list serve — a stale pin
+    // degrades the served surface, so the degradation must be observable
+    // here (the 2026-12-15 pdt binding-gap class: every pin silently
+    // unresolved → agent seats served meta verbs only, health said healthy).
+    let pin_serve = app_state.server.get_pin_serve().await;
+    let mut tool_serve = serde_json::Map::new();
+    tool_serve.insert("mode".to_string(), Value::String(pin_serve.mode));
+    tool_serve.insert(
+        "pinned_total".to_string(),
+        Value::Number(pin_serve.pinned_total.into()),
+    );
+    tool_serve.insert(
+        "pinned_resolved".to_string(),
+        Value::Number(pin_serve.resolved.len().into()),
+    );
+    tool_serve.insert(
+        "pinned_unresolved".to_string(),
+        Value::Array(
+            pin_serve
+                .unresolved
+                .into_iter()
+                .map(Value::String)
+                .collect(),
+        ),
+    );
+    health.insert("tool_serve".to_string(), Value::Object(tool_serve));
+
     Json(Value::Object(health))
 }
 

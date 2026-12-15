@@ -45,12 +45,53 @@ pub struct ToolDefinition {
     pub api_name: String,
 }
 
+/// Tool-serve state of the most recent tools/list serve — the honest
+/// surface for pin resolution. A configured pin that no longer resolves
+/// against the catalog must be OBSERVABLE (here + on /health), never a
+/// silent warn-and-drop: the 2026-12-15 pdt binding-gap class (stale
+/// camelCase-era pins vs a snake_case catalog render collapsed every
+/// agent seat's surface to the meta verbs with zero client-visible signal).
+#[derive(Debug, Clone)]
+pub struct PinServeState {
+    /// "full" (no pins configured), "compact" (pins + meta verbs), or
+    /// "unknown" (no tools/list served yet this boot)
+    pub mode: String,
+    /// Pins requested by the config
+    pub pinned_total: usize,
+    /// Pins that resolved (post-normalization), in serve order
+    pub resolved: Vec<String>,
+    /// Pins that still match NOTHING — loud, never silent
+    pub unresolved: Vec<String>,
+}
+
+impl Default for PinServeState {
+    fn default() -> Self {
+        Self {
+            mode: "unknown".to_string(),
+            pinned_total: 0,
+            resolved: Vec::new(),
+            unresolved: Vec::new(),
+        }
+    }
+}
+
+/// Canonical tool-name form for pin matching: lowercase, separators
+/// stripped. Heals catalog name-form drift (camelCase-era pins vs
+/// snake_case catalog renders) without touching the wire name.
+fn canonical_tool_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| *c != '_' && *c != '-' && *c != '.')
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
 /// Aether MCP Server that dynamically generates tools from OpenAPI specs
 #[derive(Clone)]
 pub struct McpServer {
     config: Arc<RwLock<AetherConfig>>,
     tools: Arc<RwLock<HashMap<String, ToolDefinition>>>,
     api_clients: Arc<RwLock<HashMap<String, ApiClient>>>,
+    pin_serve: Arc<RwLock<PinServeState>>,
 }
 
 impl McpServer {
@@ -60,10 +101,16 @@ impl McpServer {
             config: Arc::new(RwLock::new(config)),
             tools: Arc::new(RwLock::new(HashMap::new())),
             api_clients: Arc::new(RwLock::new(HashMap::new())),
+            pin_serve: Arc::new(RwLock::new(PinServeState::default())),
         };
 
         server.reload_configuration().await?;
         Ok(server)
+    }
+
+    /// Pin-resolution state of the most recent tools/list serve (health surface).
+    pub async fn get_pin_serve(&self) -> PinServeState {
+        self.pin_serve.read().await.clone()
     }
 
     /// Get the server's configuration (for PRM)
@@ -222,7 +269,14 @@ impl McpServer {
         if config.pinned_tools.is_empty() {
             info!("📋 Using full mode (all tools)");
             drop(config);
-            self.list_all_tools().await
+            let tools = self.list_all_tools().await?;
+            *self.pin_serve.write().await = PinServeState {
+                mode: "full".to_string(),
+                pinned_total: 0,
+                resolved: Vec::new(),
+                unresolved: Vec::new(),
+            };
+            Ok(tools)
         } else {
             info!("📋 Using compact mode (pinned + search tools)");
             let pinned = config.pinned_tools.clone();
@@ -308,17 +362,59 @@ impl McpServer {
         let tools_map: HashMap<String, Tool> =
             all_tools.into_iter().map(|t| (t.name.clone(), t)).collect();
 
+        // Canonical-form index: pin matching survives catalog name-form
+        // drift (a spec re-render that changes camelCase → snake_case must
+        // not orphan every pin and silently collapse the served surface).
+        let mut canonical_map: HashMap<String, String> = HashMap::new();
+        for name in tools_map.keys() {
+            canonical_map
+                .entry(canonical_tool_name(name))
+                .or_insert_with(|| name.clone());
+        }
+
+        let mut resolved: Vec<String> = Vec::new();
+        let mut unresolved: Vec<String> = Vec::new();
         for pinned_name in pinned_tools {
-            if let Some(tool) = tools_map.get(pinned_name) {
-                tool_list.push(tool.clone());
+            let resolved_name = if tools_map.contains_key(pinned_name) {
+                Some(pinned_name.clone())
             } else {
-                warn!("Pinned tool '{}' not found", pinned_name);
+                canonical_map
+                    .get(&canonical_tool_name(pinned_name))
+                    .cloned()
+            };
+            match resolved_name {
+                Some(name) => {
+                    if name != *pinned_name {
+                        info!(
+                            "📌 Pinned tool '{}' resolved via name-form normalization to catalog name '{}'",
+                            pinned_name, name
+                        );
+                    }
+                    if let Some(tool) = tools_map.get(&name) {
+                        tool_list.push(tool.clone());
+                    }
+                    resolved.push(name);
+                }
+                None => {
+                    error!(
+                        "📌 PIN UNRESOLVED: configured pin '{}' matches NO tool in the catalog (exact or name-form-normalized) — it is NOT served. Fix the pin against the live catalog or drop it; the degradation is visible on /health (tool_serve.pinned_unresolved).",
+                        pinned_name
+                    );
+                    unresolved.push(pinned_name.clone());
+                }
             }
         }
 
         for api_name in apis {
             tool_list.extend(self.generate_search_tools(api_name));
         }
+
+        *self.pin_serve.write().await = PinServeState {
+            mode: "compact".to_string(),
+            pinned_total: pinned_tools.len(),
+            resolved,
+            unresolved,
+        };
 
         info!("Listed {} tools (compact mode)", tool_list.len());
         Ok(tool_list)

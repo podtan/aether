@@ -36,11 +36,15 @@ async fn free_port() -> u16 {
 }
 
 /// One create tool with a required `content` body parameter, backed by the
-/// mock; the contract's limit set low for a fast boundary.
-fn write_config(mock: &MockServer, port: u16) -> PathBuf {
+/// mock; the contract's limit set low for a fast boundary. `tag` is baked
+/// into the tool description — the per-instance fingerprint the identity
+/// verify reads back off the wire (every size-contract bridge carries the
+/// same tool COUNT, so only a unique marker distinguishes mine from a
+/// parallel test's).
+fn write_config(mock: &MockServer, port: u16, tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("aether-size-contract-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("mkdir");
-    let path = dir.join("config.yaml");
+    let path = dir.join(format!("config-{tag}.yaml"));
     let yaml = format!(
         r#"
 server:
@@ -51,7 +55,7 @@ max_body_bytes: {LIMIT}
 enhanced_tools:
   notes_create:
     name: notes_create
-    description: Create a note
+    description: "Create a note ({tag})"
     api_name: notes
     operation_id: createNote
     path: /notes
@@ -75,7 +79,8 @@ apis:
 "#,
         port = port,
         LIMIT = LIMIT,
-        uri = mock.uri()
+        uri = mock.uri(),
+        tag = tag
     );
     std::fs::write(&path, yaml).expect("write config");
     path
@@ -111,6 +116,62 @@ async fn spawn_bridge(config: &PathBuf, port: u16) -> KillOnDrop {
     panic!("spawned aether did not come up on :{port}");
 }
 
+/// Spawn + IDENTITY-VERIFY: free_port() releases the bind before the child
+/// re-binds it, so under a parallel suite another test's bridge can steal
+/// the port in that window — the client then talks to a FOREIGN bridge
+/// (wrong catalog: "Tool not found", wrong size limit: no 413, wrong
+/// backend mock: spurious 404). Health alone cannot prove identity here —
+/// every size-contract bridge carries exactly one enhanced tool — so the
+/// verify round-trips a real tools/list and matches the per-leg fingerprint
+/// baked into the tool description; on mismatch, respawn on a fresh port
+/// (the config is rewritten per attempt because the port is baked into it —
+/// config validation rejects port 0, so the CLI override alone can't carry
+/// the identity).
+async fn spawn_verified_bridge(
+    make_config: impl Fn(u16) -> PathBuf,
+    fingerprint: &str,
+) -> (KillOnDrop, u16, PathBuf) {
+    let http = reqwest::Client::new();
+    for _ in 0..3 {
+        let port = free_port().await;
+        let config = make_config(port);
+        let child = spawn_bridge(&config, port).await;
+        let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+        // One round-trip: the served catalog must carry THIS leg's
+        // fingerprint in a tool description — else the port was stolen by a
+        // parallel test's bridge and we respawn elsewhere.
+        let ours = match http
+            .post(format!("http://127.0.0.1:{port}/message"))
+            .json(&body)
+            .send()
+            .await
+        {
+            Ok(resp) => match resp.json::<Value>().await {
+                Ok(envelope) => envelope["result"]["tools"]
+                    .as_array()
+                    .map(|tools| {
+                        tools.iter().any(|t| {
+                            t["description"]
+                                .as_str()
+                                .map(|d| d.contains(fingerprint))
+                                .unwrap_or(false)
+                        })
+                    })
+                    .unwrap_or(false),
+                Err(_) => false,
+            },
+            Err(_) => false,
+        };
+        if ours {
+            return (child, port, config);
+        }
+        // Not ours (or unreadable) — kill and retry; the child's Drop kills it.
+        drop(child);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    panic!("could not spawn an identity-verified bridge (port-theft race persisted)");
+}
+
 async fn call_tool(
     http: &reqwest::Client,
     port: u16,
@@ -138,9 +199,11 @@ async fn backend_requests(mock: &MockServer) -> Vec<wiremock::Request> {
 #[tokio::test]
 async fn over_limit_create_is_refused_loud_and_never_reaches_the_backend() -> Result<()> {
     let mock = MockServer::start().await;
-    let port = free_port().await;
-    let config = write_config(&mock, port);
-    let _child = spawn_bridge(&config, port).await;
+    let (_child, port, _config) = spawn_verified_bridge(
+        |p| write_config(&mock, p, "over-limit-leg"),
+        "over-limit-leg",
+    )
+    .await;
     let http = reqwest::Client::new();
 
     let (status, envelope) = call_tool(
@@ -179,9 +242,11 @@ async fn over_limit_create_is_refused_loud_and_never_reaches_the_backend() -> Re
 #[tokio::test]
 async fn empty_arguments_are_reported_as_empty_never_as_a_missing_field() -> Result<()> {
     let mock = MockServer::start().await;
-    let port = free_port().await;
-    let config = write_config(&mock, port);
-    let _child = spawn_bridge(&config, port).await;
+    let (_child, port, _config) = spawn_verified_bridge(
+        |p| write_config(&mock, p, "empty-args-leg"),
+        "empty-args-leg",
+    )
+    .await;
     let http = reqwest::Client::new();
 
     for params in [
@@ -232,9 +297,11 @@ async fn create_within_the_limit_reaches_the_backend_intact() -> Result<()> {
         .expect(1)
         .mount(&mock)
         .await;
-    let port = free_port().await;
-    let config = write_config(&mock, port);
-    let _child = spawn_bridge(&config, port).await;
+    let (_child, port, _config) = spawn_verified_bridge(
+        |p| write_config(&mock, p, "within-limit-leg"),
+        "within-limit-leg",
+    )
+    .await;
     let http = reqwest::Client::new();
 
     let content = "x".repeat(1500);

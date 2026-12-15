@@ -443,3 +443,139 @@ async fn test_mcp_protocol_implementation() -> Result<()> {
 
     Ok(())
 }
+
+/// Regression pins for the 2026-12-15 pdt binding-gap class (issue 3eb0f8e8
+/// family): compact-mode pin resolution must survive catalog name-form drift
+/// (camelCase-era pins vs a snake_case catalog render), and a pin that
+/// resolves to NOTHING must be OBSERVABLE in the serve state, never a silent
+/// warn-and-drop that collapses every agent seat's surface to the meta verbs.
+#[tokio::test]
+async fn test_pinned_tools_nameform_drift_and_unresolved_surface() -> Result<()> {
+    println!("🔍 Testing pinned-tool name-form drift + unresolved-pin surfacing...");
+
+    // snake_case catalog (the json-render form) …
+    let mut enhanced_tools = std::collections::HashMap::new();
+    enhanced_tools.insert(
+        "jsonplaceholder_get_post".to_string(),
+        aether_core::types::EnhancedToolConfig {
+            name: "jsonplaceholder_get_post".to_string(),
+            description: "Retrieve a specific post by ID".to_string(),
+            api_name: "jsonplaceholder".to_string(),
+            operation_id: "get_post".to_string(),
+            path: "/posts/{id}".to_string(),
+            method: "GET".to_string(),
+            parameters: vec![aether_core::types::ParameterInfo {
+                name: "id".to_string(),
+                param_type: "path".to_string(),
+                required: true,
+                schema: serde_json::json!({"type": "integer"}),
+                source: aether_core::types::ParameterSource::User,
+                env_var: None,
+                description: None,
+            }],
+            auth_spec: None,
+        },
+    );
+    enhanced_tools.insert(
+        "jsonplaceholder_create_post".to_string(),
+        aether_core::types::EnhancedToolConfig {
+            name: "jsonplaceholder_create_post".to_string(),
+            description: "Create a new post".to_string(),
+            api_name: "jsonplaceholder".to_string(),
+            operation_id: "create_post".to_string(),
+            path: "/posts".to_string(),
+            method: "POST".to_string(),
+            parameters: vec![],
+            auth_spec: None,
+        },
+    );
+
+    // … pinned by the camelCase-era form (the incident shape) + one pin
+    // that matches nothing (the loud-path specimen).
+    let config = AetherConfig {
+        server: Some(aether_config::ServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 8080,
+            log_level: "info".to_string(),
+            public_url: None,
+        }),
+        apis: {
+            let mut apis = std::collections::HashMap::new();
+            apis.insert(
+                "jsonplaceholder".to_string(),
+                aether_config::ApiConfig {
+                    base_url: "https://jsonplaceholder.typicode.com".to_string(),
+                    openapi_spec: String::new(),
+                    timeout: Some(30),
+                    authentication: None,
+                },
+            );
+            apis
+        },
+        tools: std::collections::HashMap::new(),
+        enhanced_tools,
+        pinned_tools: vec![
+            "jsonplaceholder_getPost".to_string(),
+            "jsonplaceholder_createPost".to_string(),
+            "jsonplaceholder_gone_tool".to_string(),
+        ],
+        prm: None,
+        max_body_bytes: aether_config::DEFAULT_MAX_BODY_BYTES,
+        oidc: None,
+        session: None,
+        dev: None,
+        mcp_auth: None,
+    };
+
+    let server = McpServer::new(config.clone()).await?;
+    let tools = server.list_tools().await?;
+    let names: Vec<String> = tools.iter().map(|t| t.name.clone()).collect();
+
+    // 1. The camelCase-era pins RESOLVE to the snake_case catalog tools.
+    assert!(
+        names.contains(&"jsonplaceholder_get_post".to_string()),
+        "camelCase-era pin must resolve to the snake_case catalog tool; served: {:?}",
+        names
+    );
+    assert!(
+        names.contains(&"jsonplaceholder_create_post".to_string()),
+        "camelCase-era pin must resolve to the snake_case catalog tool; served: {:?}",
+        names
+    );
+
+    // 2. The meta verbs are still served in compact mode.
+    assert!(
+        names.contains(&"jsonplaceholder_search_tools".to_string()),
+        "compact mode must serve the search meta verb"
+    );
+    assert!(
+        names.contains(&"jsonplaceholder_list_tools".to_string()),
+        "compact mode must serve the list meta verb"
+    );
+
+    // 3. The unresolved pin is NOT silently swallowed — the serve state
+    //    carries it loud (and /health reads the same state).
+    let pin_serve = server.get_pin_serve().await;
+    assert_eq!(pin_serve.mode, "compact");
+    assert_eq!(pin_serve.pinned_total, 3);
+    assert_eq!(pin_serve.resolved.len(), 2, "two pins resolve");
+    assert_eq!(
+        pin_serve.unresolved,
+        vec!["jsonplaceholder_gone_tool".to_string()],
+        "the unresolvable pin must be surfaced by name, never dropped silent"
+    );
+
+    // 4. Full mode records its own honest state.
+    let mut full_config = config.clone();
+    full_config.pinned_tools = Vec::new();
+    let full_server = McpServer::new(full_config).await?;
+    let full_tools = full_server.list_tools().await?;
+    assert_eq!(full_tools.len(), 2, "full mode serves the whole catalog");
+    let full_state = full_server.get_pin_serve().await;
+    assert_eq!(full_state.mode, "full");
+    assert_eq!(full_state.pinned_total, 0);
+    assert!(full_state.unresolved.is_empty());
+
+    println!("✅ Name-form drift resolution + unresolved-pin surfacing verified");
+    Ok(())
+}
