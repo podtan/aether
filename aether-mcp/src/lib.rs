@@ -629,11 +629,7 @@ impl McpServer {
 
         let full_query_score =
             jaro_winkler(&query_lower, &name_lower).max(jaro_winkler(&query_lower, &desc_lower));
-        if full_query_score > 0.6 {
-            return true;
-        }
-
-        false
+        full_query_score > 0.6
     }
 
     /// Call an enhanced tool (with parameter source metadata)
