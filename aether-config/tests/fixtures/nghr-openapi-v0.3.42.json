@@ -10,9 +10,60 @@
             "name": "MIT OR Apache-2.0",
             "identifier": "MIT OR Apache-2.0"
         },
-        "version": "0.3.38"
+        "version": "0.3.42"
     },
     "paths": {
+        "/api/v1/assets/{id}/share-with-team": {
+            "post": {
+                "tags": [
+                    "assets"
+                ],
+                "summary": "Share an asset with a team \u2014 the LEG 3 action (workstream da08eead).",
+                "operationId": "share_with_team",
+                "parameters": [
+                    {
+                        "name": "id",
+                        "in": "path",
+                        "description": "Asset ID (in the request's instance scope)",
+                        "required": true,
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                ],
+                "requestBody": {
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "$ref": "#/components/schemas/ShareWithTeamRequest"
+                            }
+                        }
+                    },
+                    "required": true
+                },
+                "responses": {
+                    "200": {
+                        "description": "Team granted (or already granted \u2014 already_shared=true)",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/ShareWithTeamResponse"
+                                }
+                            }
+                        }
+                    },
+                    "404": {
+                        "description": "Asset or team does not resolve \u2014 nothing written"
+                    },
+                    "409": {
+                        "description": "Asset is private \u2014 share-with-team never widens private"
+                    },
+                    "502": {
+                        "description": "PDT upstream failure \u2014 nothing written"
+                    }
+                }
+            }
+        },
         "/api/v1/documents": {
             "get": {
                 "tags": [
@@ -1593,6 +1644,53 @@
                         "description": "Task not found"
                     }
                 }
+            },
+            "patch": {
+                "tags": [
+                    "tasks"
+                ],
+                "summary": "PATCH /api/v1/tasks/{id} \u2014 full partial update (issue 843bddf3).",
+                "description": "All fields are Option<> (the UpdateProjectRequest pattern): a field left\nout is UNCHANGED. At least one field must be provided. The status-only\nendpoint (`PATCH /tasks/{id}/status`) stays as the lightweight\nconvenience \u2014 this endpoint does not replace it.",
+                "operationId": "update_task",
+                "parameters": [
+                    {
+                        "name": "id",
+                        "in": "path",
+                        "description": "Task ID",
+                        "required": true,
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                ],
+                "requestBody": {
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "$ref": "#/components/schemas/UpdateTaskRequest"
+                            }
+                        }
+                    },
+                    "required": true
+                },
+                "responses": {
+                    "200": {
+                        "description": "Task updated",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Task"
+                                }
+                            }
+                        }
+                    },
+                    "400": {
+                        "description": "Validation failed (empty body, empty title/description)"
+                    },
+                    "404": {
+                        "description": "Task not found"
+                    }
+                }
             }
         },
         "/api/v1/tasks/{id}/status": {
@@ -1863,8 +1961,8 @@
             "CreateDocumentRequest": {
                 "type": "object",
                 "required": [
-                    "attached_to",
-                    "title"
+                    "title",
+                    "attached_to"
                 ],
                 "properties": {
                     "attached_to": {
@@ -2087,8 +2185,8 @@
             "Document": {
                 "type": "object",
                 "required": [
-                    "attached_to",
                     "title",
+                    "attached_to",
                     "id"
                 ],
                 "properties": {
@@ -2838,6 +2936,61 @@
                     }
                 }
             },
+            "ShareWithTeamRequest": {
+                "type": "object",
+                "description": "Request body for share-with-team.",
+                "required": [
+                    "team"
+                ],
+                "properties": {
+                    "team": {
+                        "type": "string",
+                        "description": "The team \u2014 its PDT group NAME (canonical band reference) or its\ngroup id. Resolved against the team's store before anything is\nwritten; unresolved teams are refused loud (an inert band entry is\na born-invisible factory)."
+                    },
+                    "team_instance": {
+                        "type": [
+                            "string",
+                            "null"
+                        ],
+                        "description": "The store the team lives in (the workspace store when the asset\nsits in a leaf). Absent = the request's own instance scope."
+                    }
+                }
+            },
+            "ShareWithTeamResponse": {
+                "type": "object",
+                "description": "Response for share-with-team.",
+                "required": [
+                    "asset_id",
+                    "team",
+                    "visibility",
+                    "owner_groups",
+                    "already_shared"
+                ],
+                "properties": {
+                    "already_shared": {
+                        "type": "boolean",
+                        "description": "True when the team name was ALREADY in the band (the re-share\nno-op) \u2014 nothing was written."
+                    },
+                    "asset_id": {
+                        "type": "string",
+                        "description": "The asset id the band was written on."
+                    },
+                    "owner_groups": {
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        }
+                    },
+                    "team": {
+                        "$ref": "#/components/schemas/TeamRef",
+                        "description": "The resolved team (id + canonical name)."
+                    },
+                    "visibility": {
+                        "type": "string",
+                        "description": "The band AFTER the write (visibility + owner_groups)."
+                    }
+                }
+            },
             "Skill": {
                 "type": "object",
                 "required": [
@@ -3139,6 +3292,22 @@
                     "Completed",
                     "Blocked"
                 ]
+            },
+            "TeamRef": {
+                "type": "object",
+                "description": "The resolved team reference.",
+                "required": [
+                    "id",
+                    "name"
+                ],
+                "properties": {
+                    "id": {
+                        "type": "string"
+                    },
+                    "name": {
+                        "type": "string"
+                    }
+                }
             },
             "UpdateEmployeeStatusRequest": {
                 "type": "object",
