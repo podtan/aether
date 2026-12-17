@@ -26,3 +26,11 @@ dotenv = { workspace = true }
 axum = { workspace = true }
 tower = { workspace = true }
 tower-http = { workspace = true }
+
+[dev-dependencies]
+# Integration tests spawn the `aether` binary (CARGO_BIN_EXE_aether) and
+# drive it over SSE / stdio / HTTP against a wiremock backend — these tests
+# live in the BIN's package precisely so `cargo test` builds the bin itself.
+rmcp = { version = "0.3.0", features = ["client", "reqwest", "transport-sse-client", "transport-child-process"] }
+reqwest = { version = "0.12", features = ["json", "rustls-tls-webpki-roots", "stream"], default-features = false }
+wiremock = "0.6"

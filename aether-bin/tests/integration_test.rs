@@ -12,14 +12,19 @@ use rmcp::{
 use std::path::PathBuf;
 use tokio::process::Command;
 
-/// Test configuration path  
-// Absolute paths: cargo test runs with the PACKAGE dir as CWD, and the
-// example configs + the built binary live at the workspace root.
+/// Test configuration path
+// Absolute path: cargo test runs with the PACKAGE dir as CWD, and the
+// example configs live at the workspace root.
 const TEST_CONFIG_PATH: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../examples/configs/jsonplaceholder/config.yaml"
 );
-const AETHER_BIN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../target/debug/aether");
+// The server binary under test — cargo's own contract. This test lives in
+// the BIN's package, so `cargo test` builds `aether` and sets its path here.
+// Never a hard-coded target/debug path: `cargo test` does not build a plain
+// bin a test spawns by path, so a fresh tree fails ENOENT and a warm tree
+// tests whatever stale artifact happens to sit there.
+const AETHER_BIN: &str = env!("CARGO_BIN_EXE_aether");
 
 struct KillOnDrop(tokio::process::Child);
 impl Drop for KillOnDrop {

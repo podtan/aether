@@ -20,7 +20,11 @@ use std::path::PathBuf;
 use tokio::process::Command;
 use wiremock::{matchers, Mock, MockServer, ResponseTemplate};
 
-const AETHER_BIN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../target/debug/aether");
+// The bridge under test — cargo's own contract: this test lives in the BIN's
+// package, so `cargo test` builds `aether` and sets its path here (a
+// hard-coded target/debug path is never built by `cargo test`: a fresh tree
+// fails ENOENT, a warm tree tests a stale artifact).
+const AETHER_BIN: &str = env!("CARGO_BIN_EXE_aether");
 const LIMIT: usize = 2048;
 
 struct KillOnDrop(tokio::process::Child);

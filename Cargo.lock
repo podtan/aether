@@ -19,7 +19,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "aether-api"
-version = "0.3.17"
+version = "0.3.18"
 dependencies = [
  "aether-auth",
  "aether-config",
@@ -33,7 +33,7 @@ dependencies = [
 
 [[package]]
 name = "aether-auth"
-version = "0.3.17"
+version = "0.3.18"
 dependencies = [
  "aether-core",
  "anyhow",
@@ -47,7 +47,7 @@ dependencies = [
 
 [[package]]
 name = "aether-bin"
-version = "0.3.17"
+version = "0.3.18"
 dependencies = [
  "aether-config",
  "aether-core",
@@ -57,17 +57,20 @@ dependencies = [
  "axum",
  "clap",
  "dotenv",
+ "reqwest 0.12.22",
+ "rmcp",
  "serde_json",
  "tokio",
  "tower",
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "wiremock",
 ]
 
 [[package]]
 name = "aether-cli"
-version = "0.3.17"
+version = "0.3.18"
 dependencies = [
  "aether-config",
  "aether-core",
@@ -84,7 +87,7 @@ dependencies = [
 
 [[package]]
 name = "aether-config"
-version = "0.3.17"
+version = "0.3.18"
 dependencies = [
  "aether-core",
  "serde",
@@ -97,7 +100,7 @@ dependencies = [
 
 [[package]]
 name = "aether-core"
-version = "0.3.17"
+version = "0.3.18"
 dependencies = [
  "serde",
  "serde_json",
@@ -107,7 +110,7 @@ dependencies = [
 
 [[package]]
 name = "aether-mcp"
-version = "0.3.17"
+version = "0.3.18"
 dependencies = [
  "aether-api",
  "aether-auth",
@@ -144,7 +147,7 @@ dependencies = [
 
 [[package]]
 name = "aether-web"
-version = "0.3.17"
+version = "0.3.18"
 dependencies = [
  "aether-auth",
  "aether-config",
