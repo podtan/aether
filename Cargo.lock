@@ -1783,9 +1783,9 @@ dependencies = [
 
 [[package]]
 name = "pep"
-version = "0.5.23"
+version = "0.5.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "117febb3fb962709612c8ee5e31db462b85044a9ef5a5a46429d271e88897a34"
+checksum = "fe7e6119351c6e664cbd86dc2a48a248285c7eabfedaf34d98e2e35f7c18e65a"
 dependencies = [
  "anyhow",
  "axum",
