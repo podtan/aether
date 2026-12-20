@@ -10,7 +10,7 @@
             "name": "MIT OR Apache-2.0",
             "identifier": "MIT OR Apache-2.0"
         },
-        "version": "0.3.42"
+        "version": "0.3.43"
     },
     "paths": {
         "/api/v1/assets/{id}/share-with-team": {
@@ -1961,8 +1961,8 @@
             "CreateDocumentRequest": {
                 "type": "object",
                 "required": [
-                    "title",
-                    "attached_to"
+                    "attached_to",
+                    "title"
                 ],
                 "properties": {
                     "attached_to": {
@@ -2185,8 +2185,8 @@
             "Document": {
                 "type": "object",
                 "required": [
-                    "title",
                     "attached_to",
+                    "title",
                     "id"
                 ],
                 "properties": {
