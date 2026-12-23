@@ -9,18 +9,17 @@ use aether_core::{
 use reqwest::{Client, Method, Response};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
 
-/// Describe a transport-layer `reqwest::Error` so a caller can CLASSIFY the
-/// failure from the wire. The reqwest `Display` alone is cause-less —
-/// "error sending request for url (…)" — so every seat that hit a backend
-/// blip saw one string for connect-refused, reset, closed-before-complete
-/// and timeout alike, and could only attribute it by reading this crate.
-/// Fail loud means saying what happened: a class tag built from the reqwest
-/// kind flags, then the full source chain. Nothing here retries — aether
-/// sends exactly one request per tool call.
-pub(crate) fn describe_transport_error(e: &reqwest::Error) -> String {
+/// Classify a transport-layer `reqwest::Error` from its kind flags —
+/// `connect|timeout|request|body|decode`, joined with `|`. The reqwest
+/// `Display` alone is cause-less — "error sending request for url (…)" —
+/// so every seat that hit a backend blip saw one string for connect-refused,
+/// reset, closed-before-complete and timeout alike, and could only attribute
+/// it by reading this crate. This tag is the part that is safe to JOURNAL:
+/// it names the class and nothing else.
+pub(crate) fn transport_error_class(e: &reqwest::Error) -> String {
     let mut classes = Vec::new();
     if e.is_connect() {
         classes.push("connect");
@@ -37,13 +36,47 @@ pub(crate) fn describe_transport_error(e: &reqwest::Error) -> String {
     if e.is_decode() {
         classes.push("decode");
     }
+    classes.join("|")
+}
+
+/// Describe a transport-layer `reqwest::Error` so a caller can CLASSIFY the
+/// failure from the wire: the class tag, then the full source chain.
+/// Fail loud means saying what happened. Nothing here retries — aether
+/// sends exactly one request per tool call.
+pub(crate) fn describe_transport_error(e: &reqwest::Error) -> String {
     let mut chain = vec![e.to_string()];
     let mut source = std::error::Error::source(e);
     while let Some(cause) = source {
         chain.push(cause.to_string());
         source = cause.source();
     }
-    format!("[class: {}] {}", classes.join("|"), chain.join(": "))
+    format!("[class: {}] {}", transport_error_class(e), chain.join(": "))
+}
+
+/// The ONE journal line for an upstream send that failed in transport — the
+/// request-log form (method · path · operation · class · elapsed), observability
+/// only. Deliberately NOT in the line: the request body, the resolved URL (its
+/// query string may carry caller data — the path here is the spec TEMPLATE)
+/// and the reqwest source chain (the caller still receives the full classified
+/// error; the journal gets the class). Without this line the bridge journal
+/// carries NO trace of an upstream timeout: the error reaches the caller and
+/// nothing is logged at the send site, so an ERROR-line census cannot see the
+/// class at all.
+pub(crate) fn send_failure_line(
+    method: &str,
+    path: &str,
+    operation_id: &str,
+    class: &str,
+    elapsed: Duration,
+) -> String {
+    format!(
+        "upstream send failed: {} {} (operation: {}) — class: {} — {} ms",
+        method,
+        path,
+        operation_id,
+        class,
+        elapsed.as_millis()
+    )
 }
 
 /// API client for making HTTP requests
@@ -115,8 +148,22 @@ impl ApiClient {
             info!("ℹ️  No authentication to apply");
         }
 
-        // Execute the request
+        // Execute the request. A transport failure (connect, timeout, reset,
+        // closed-before-complete) is classified and returned to the caller —
+        // and leaves ONE journal line at the send site: the request-log form,
+        // no body. The caller's error string is unchanged.
+        let started = Instant::now();
         let response = request.send().await.map_err(|e| {
+            warn!(
+                "{}",
+                send_failure_line(
+                    &operation.method,
+                    &operation.path,
+                    &operation.operation_id,
+                    &transport_error_class(&e),
+                    started.elapsed()
+                )
+            );
             AetherError::Api(format!("Request failed: {}", describe_transport_error(&e)))
         })?;
 
@@ -533,6 +580,57 @@ impl ApiClient {
             content: Value::Object(response_data),
             is_error,
         })
+    }
+}
+
+#[cfg(test)]
+mod send_failure_line_tests {
+    use super::*;
+
+    /// The journal line is observability only: method · path TEMPLATE ·
+    /// operation · class · elapsed. By construction it cannot carry a body,
+    /// a query string or the resolved URL.
+    #[test]
+    fn send_failure_line_names_the_class_and_nothing_sensitive() {
+        let line = send_failure_line(
+            "GET",
+            "/api/v1/messages/{id}",
+            "get_message",
+            "timeout|request",
+            Duration::from_millis(30_001),
+        );
+        assert_eq!(
+            line,
+            "upstream send failed: GET /api/v1/messages/{id} (operation: get_message) \
+             — class: timeout|request — 30001 ms"
+        );
+        assert!(!line.contains('?'), "never a query string: {line}");
+        assert!(!line.contains("url"), "never the resolved URL: {line}");
+    }
+
+    /// The wire string's shape is a contract callers match on ("[class: …] …"),
+    /// and the class tag must still name a refused connect — exercised through
+    /// a real reqwest error (a closed loopback port), not a mock.
+    #[tokio::test]
+    async fn transport_error_class_tags_a_refused_connect() {
+        let client = ApiClient::new(
+            "http://127.0.0.1:1".to_string(),
+            Some(Duration::from_secs(5)),
+        )
+        .expect("client");
+        let err = client
+            .client
+            .get("http://127.0.0.1:1/x")
+            .send()
+            .await
+            .expect_err("a closed loopback port refuses the connect");
+        let class = transport_error_class(&err);
+        assert!(class.contains("connect"), "class tag: {class}");
+        let described = describe_transport_error(&err);
+        assert!(
+            described.starts_with(&format!("[class: {class}] ")),
+            "describe prefix: {described}"
+        );
     }
 }
 
