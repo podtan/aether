@@ -12,6 +12,7 @@ use tracing::{info, warn};
 pub mod directory;
 pub mod generator;
 pub mod openapi;
+pub mod spec_guard;
 
 /// Fail-loud size contract — the largest request body, in bytes, the bridge
 /// (a) accepts inbound on its MCP message endpoints and (b) forwards upstream

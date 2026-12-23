@@ -85,16 +85,12 @@ impl OpenApiProcessor {
         for (path, path_item) in paths {
             if let Some(path_obj) = path_item.as_object() {
                 for (method, operation) in path_obj {
-                    if method.starts_with('x') || !is_http_method(method) {
+                    if !is_operation_method(method) {
                         continue;
                     }
 
                     if let Some(op_obj) = operation.as_object() {
-                        let operation_id = op_obj
-                            .get("operationId")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or(&format!("{}_{}", method, path.replace('/', "_")))
-                            .to_string();
+                        let operation_id = operation_key(op_obj, method, path);
 
                         let summary = op_obj
                             .get("summary")
@@ -158,11 +154,34 @@ pub struct Parameter {
     pub schema: Value,
 }
 
+/// The key a rendered tool is derived from: the operation's `operationId`,
+/// or `{method}_{path}` (slashes as underscores) when the spec omits it.
+///
+/// ONE definition for the renderer (`extract_operations`) and the spec-shrink
+/// guard (`spec_guard`): a guard that keyed operations differently from the
+/// renderer could pass a re-render that drops tools.
+pub(crate) fn operation_key(
+    op_obj: &serde_json::Map<String, Value>,
+    method: &str,
+    path: &str,
+) -> String {
+    match op_obj.get("operationId").and_then(|v| v.as_str()) {
+        Some(operation_id) => operation_id.to_string(),
+        None => format!("{}_{}", method, path.replace('/', "_")),
+    }
+}
+
 fn is_http_method(method: &str) -> bool {
     matches!(
         method.to_lowercase().as_str(),
         "get" | "post" | "put" | "delete" | "patch" | "head" | "options"
     )
+}
+
+/// Whether a `paths` entry key is an HTTP operation (shared by the renderer
+/// and the spec-shrink guard, so both walk the same operations).
+pub(crate) fn is_operation_method(method: &str) -> bool {
+    !method.starts_with('x') && is_http_method(method)
 }
 
 fn extract_parameters(

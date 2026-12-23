@@ -11,8 +11,18 @@ use std::path::PathBuf;
 use tracing::{error, info};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
+mod spec_check;
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // `aether spec-check …` — the deploy's re-render guard (see spec_check).
+    // Dispatched on the first word, before any logging or server setup: its
+    // stdout/stderr and exit code ARE the contract. The server's own
+    // argument tree below is untouched.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("spec-check")) {
+        std::process::exit(spec_check::main());
+    }
+
     // Load environment variables from .env file if it exists
     if let Err(e) = dotenv::dotenv() {
         // It's okay if .env file doesn't exist, just log it at debug level

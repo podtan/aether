@@ -131,6 +131,9 @@ See `SPLIT_SERVICES_ARCHITECTURE.md` for detailed deployment architecture.
 - Enhanced tools: pre-processed metadata with parameter source detection
 - Environment variable substitution at runtime
 
+#### Spec re-render guard (`aether spec-check`)
+In multi-config mode every restart re-renders an API's tools from the spec file next to its `config.yaml`. A re-pull can come back SMALLER than the live render — a credential-filtered pull omits every operation its credential is not gated for — and the smaller spec silently drops tools from the bridge on the next restart. `aether spec-check --api <name> --live <live spec> --candidate <pulled spec>` is the deploy's guard BEFORE the swap + restart: exit 0 when the candidate renders every operation the live spec renders (it may add some; no live render yet = a first deploy, exit 0); exit 3 `SPEC SHRINK REFUSED` with every lost operation and path named — the command never touches the live file, the swap that does not happen IS the refusal; exit 1 when an input cannot be read or rendered, or the invocation is malformed (never a silent pass). `--allow-shrink` accepts a deliberate removal explicitly (exit 0; the losses are still named). Operations are keyed exactly as the renderer keys them (`operationId`, else `{method}_{path}`), so the guard cannot pass a render that drops tools — a count-only comparison can. The verdict carries the API's shape only (method, path, operation id).
+
 #### MCP Protocol (`aether-mcp`)
 - Implements MCP specification
 - Supported messages: `tools/list`, `tools/call`, `ping`
