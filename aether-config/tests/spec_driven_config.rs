@@ -378,14 +378,15 @@ async fn org_chart_tools_derive_with_handler_contract() {
     // tool→handler (the loud-failure contract travels in the spec: 404 on
     // subtree, 404+422 on set-manager — never silent-empty).
     //
-    // The fixture is the SERVED nghr spec, re-pulled on each aether release
-    // window (handler-generated via utoipa, exported from a live server at
-    // the deployed pin; v0.3.43 = the 2026-12-20 re-pull) — tracked in-repo
-    // because configs/ is gitignored (deploy-local, prod re-pulls at deploy
-    // time). When nghr's contract moves, the fixture update rides the next
-    // window; drift fails here, loud.
+    // The fixture is the nghr spec at the deployed pin, re-pulled on each
+    // aether release window (v0.3.55 = the 2026-12-25 re-pull: the COMMITTED
+    // spec artifact at nghr tag v0.3.55 — 97,767 B, sha256-16
+    // ad4342070e3619ec; the same document the live server renders) — tracked
+    // in-repo because configs/ is gitignored (deploy-local, prod re-pulls at
+    // deploy time). When nghr's contract moves, the fixture update rides the
+    // next window; drift fails here, loud.
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/nghr-openapi-v0.3.43.json");
+        .join("tests/fixtures/nghr-openapi-v0.3.55.json");
     let openapi = std::fs::read_to_string(&fixture).expect("nghr spec fixture must exist");
 
     let config = aether_config::generator::generate_config_from_openapi(
@@ -394,7 +395,7 @@ async fn org_chart_tools_derive_with_handler_contract() {
         "http://localhost:8081",
     )
     .await
-    .expect("org tools must derive from the served nghr v0.3.43 spec");
+    .expect("org tools must derive from the nghr v0.3.55 spec");
 
     // spec→tool: all four org tools derive from the served spec.
     for expected in [
@@ -427,10 +428,14 @@ async fn org_chart_tools_derive_with_handler_contract() {
     // additions derive as tools: the v0.3.9 → v0.3.38 re-pull (PATCH issue
     // assignee) and the v0.3.38 → v0.3.42 re-pull (PATCH tasks/{id} — nghr
     // 0.3.40; POST assets/{id}/share-with-team, the LEG 3 op — 0.3.41); the
-    // v0.3.42 → v0.3.43 re-pull (2026-12-20) is contract-stable — nothing added.
+    // v0.3.42 → v0.3.43 re-pull (2026-12-20) is contract-stable — nothing added;
+    // the v0.3.43 → v0.3.55 re-pull (2026-12-25) adds two list ops
+    // (GET projects/{id}/access, GET projects/{id}/issues) — presence is
+    // never asserted below: a tool derives or the derivation itself fails;
+    // v0.3.54 → v0.3.55 moves no path or operation.
     let spec: serde_json::Value = serde_json::from_str(&openapi).expect("fixture parses");
     assert_eq!(
-        spec["info"]["version"], "0.3.43",
+        spec["info"]["version"], "0.3.55",
         "fixture must be the nghr spec it is named after"
     );
     for added in [
