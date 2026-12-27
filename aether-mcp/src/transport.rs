@@ -18,7 +18,13 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::Value;
-use std::{collections::HashMap, convert::Infallible, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    convert::Infallible,
+    net::SocketAddr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::sync::{mpsc, RwLock};
 use tokio_stream::StreamExt;
 use tower::ServiceBuilder;
@@ -51,6 +57,7 @@ pub struct HttpSseTransport {
     server: Arc<McpServer>,
     sse_state: Arc<SseState>,
     bind_addr: SocketAddr,
+    boot: BootIdentity,
 }
 
 impl HttpSseTransport {
@@ -60,6 +67,7 @@ impl HttpSseTransport {
             server: Arc::new(server),
             sse_state: SseState::new(),
             bind_addr,
+            boot: BootIdentity::new(),
         }
     }
 
@@ -90,6 +98,7 @@ impl HttpSseTransport {
             server: self.server,
             sse_state: self.sse_state,
             prm_config: pep_prm_config.clone(),
+            boot: self.boot.clone(),
         };
 
         // Create auth middleware state if configured
@@ -162,12 +171,56 @@ impl HttpSseTransport {
     }
 }
 
+/// Boot identity for the health faces. The stamp is BORN AT CONSTRUCTION —
+/// captured when the transport is built during process start-up — and never
+/// lazily read: a stamp taken on the first status request names the first
+/// question, not the start (ADD596). Two `/health` reads answer the SAME
+/// `started_at`, and it predates both; `uptime_secs` is derived from the same
+/// construction instant.
+#[derive(Clone, Debug)]
+pub struct BootIdentity {
+    started_at: chrono::DateTime<chrono::Utc>,
+    started: Instant,
+    pid: u32,
+}
+
+impl Default for BootIdentity {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BootIdentity {
+    pub fn new() -> Self {
+        Self {
+            started_at: chrono::Utc::now(),
+            started: Instant::now(),
+            pid: std::process::id(),
+        }
+    }
+
+    /// The construction instant, RFC 3339 — the same string on every read.
+    pub fn started_at(&self) -> String {
+        self.started_at.to_rfc3339()
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Seconds since construction, from the monotonic clock.
+    pub fn uptime_secs(&self) -> u64 {
+        self.started.elapsed().as_secs()
+    }
+}
+
 /// Application state combining server and SSE state
 #[derive(Clone)]
 pub struct AppState {
     pub server: Arc<McpServer>,
     pub sse_state: Arc<SseState>,
     pub prm_config: Option<pep::PrmConfig>,
+    pub boot: BootIdentity,
 }
 
 /// Handle MCP messages via POST /message (session-based)
@@ -444,6 +497,21 @@ pub async fn health_check(State(app_state): State<AppState>) -> Json<Value> {
         Value::Number(connection_count.into()),
     );
 
+    // Boot identity (ADD596): BORN AT CONSTRUCTION — the same started_at on
+    // every read, and it predates the first question.
+    health.insert(
+        "started_at".to_string(),
+        Value::String(app_state.boot.started_at()),
+    );
+    health.insert(
+        "pid".to_string(),
+        Value::Number(app_state.boot.pid().into()),
+    );
+    health.insert(
+        "uptime_secs".to_string(),
+        Value::Number(app_state.boot.uptime_secs().into()),
+    );
+
     // Pin-resolution state of the last tools/list serve — a stale pin
     // degrades the served surface, so the degradation must be observable
     // here (the 2026-12-15 pdt binding-gap class: every pin silently
@@ -592,6 +660,7 @@ pub struct MultiConfigTransport {
     multi_server: Arc<MultiConfigServer>,
     web_state: WebState,
     bind_addr: SocketAddr,
+    boot: BootIdentity,
 }
 
 impl MultiConfigTransport {
@@ -610,6 +679,7 @@ impl MultiConfigTransport {
             web_state: WebState::new_with_runtime_apis_callback(runtime_apis_callback),
             multi_server: multi_server_arc,
             bind_addr,
+            boot: BootIdentity::new(),
         }
     }
 
@@ -625,6 +695,7 @@ impl MultiConfigTransport {
             auth_configs: Arc::new(RwLock::new(HashMap::new())),
             oauth_facades: Arc::new(RwLock::new(HashMap::new())),
             server_base_url: format!("http://{}", self.bind_addr),
+            boot: self.boot.clone(),
         };
 
         // Create upload callback that uses the multi-config server
@@ -803,6 +874,7 @@ impl MultiConfigTransport {
             auth_configs: Arc::new(RwLock::new(auth_configs.clone())),
             oauth_facades: oauth_facades.clone(),
             server_base_url: format!("http://{}", self.bind_addr),
+            boot: self.boot.clone(),
         };
 
         // Group APIs by dedicated vs shared
@@ -843,6 +915,7 @@ impl MultiConfigTransport {
                 auth_config: auth_configs.get(&api_name).cloned(),
                 oauth_facades: oauth_facades.clone(),
                 dedicated_port_url: public_url,
+                boot: self.boot.clone(),
             };
 
             info!(
@@ -1138,6 +1211,7 @@ pub struct DedicatedApiState {
     /// request so a facade that builds late is served without a restart.
     pub oauth_facades: FacadeMap,
     pub dedicated_port_url: String,
+    pub boot: BootIdentity,
 }
 
 impl DedicatedApiState {
@@ -1212,6 +1286,7 @@ pub struct MultiAppState {
     auth_configs: Arc<RwLock<HashMap<String, crate::middleware::AuthMiddlewareState>>>,
     oauth_facades: Arc<RwLock<HashMap<String, OAuthFacade>>>,
     server_base_url: String,
+    boot: BootIdentity,
 }
 
 impl MultiAppState {
@@ -1836,6 +1911,9 @@ pub async fn handle_multi_health(State(app_state): State<MultiAppState>) -> Json
         "status": "healthy",
         "server": "aether-mcp-multi",
         "version": env!("CARGO_PKG_VERSION"),
+        "started_at": app_state.boot.started_at(),
+        "pid": app_state.boot.pid(),
+        "uptime_secs": app_state.boot.uptime_secs(),
         "configured_apis": apis.len(),
         "apis": apis,
         "sse_connections": connection_count
@@ -2287,6 +2365,9 @@ pub async fn handle_dedicated_health(State(state): State<DedicatedApiState>) -> 
         "server": "aether-mcp-dedicated",
         "version": env!("CARGO_PKG_VERSION"),
         "api": state.api_name,
+        "started_at": state.boot.started_at(),
+        "pid": state.boot.pid(),
+        "uptime_secs": state.boot.uptime_secs(),
         "sse_connections": connection_count
     }))
 }
@@ -2309,4 +2390,30 @@ async fn oauth2_callback_redirect(
     }
 
     axum::response::Redirect::to(&redirect_url)
+}
+
+#[cfg(test)]
+mod boot_identity_tests {
+    use super::BootIdentity;
+    use chrono::Utc;
+
+    /// ADD596's pin: two reads answer the SAME started_at, it predates the
+    /// first read, and uptime advances while the stamp does not.
+    #[test]
+    fn started_at_is_born_at_construction_and_never_moves() {
+        let boot = BootIdentity::new();
+        let first = boot.started_at();
+        let parsed = chrono::DateTime::parse_from_rfc3339(&first).expect("rfc3339");
+        assert!(
+            parsed.with_timezone(&Utc) <= Utc::now(),
+            "the stamp predates the first read: {first}"
+        );
+        assert_eq!(boot.pid(), std::process::id());
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        assert_eq!(boot.started_at(), first, "the stamp never moves");
+        assert!(
+            boot.uptime_secs() >= 1,
+            "uptime advances from the construction instant"
+        );
+    }
 }

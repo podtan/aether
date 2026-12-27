@@ -79,6 +79,28 @@ pub(crate) fn send_failure_line(
     )
 }
 
+/// The journal line for a non-2xx upstream ANSWER — the request reached the
+/// backend and the backend answered. The same no-sensitive-data form as
+/// [`send_failure_line`]: method · path TEMPLATE · operation · status ·
+/// elapsed. Never the body, the query string or the resolved URL: a 404 for a
+/// missing id must not print the id into the journal.
+pub(crate) fn upstream_answer_line(
+    method: &str,
+    path: &str,
+    operation_id: &str,
+    status: u16,
+    elapsed: Duration,
+) -> String {
+    format!(
+        "upstream answered {}: {} {} (operation: {}) — {} ms",
+        status,
+        method,
+        path,
+        operation_id,
+        elapsed.as_millis()
+    )
+}
+
 /// API client for making HTTP requests
 pub struct ApiClient {
     client: Client,
@@ -168,7 +190,7 @@ impl ApiClient {
         })?;
 
         // Process the response
-        self.process_response(response).await
+        self.process_response(response, operation, started).await
     }
 
     /// Build an HTTP request from operation and parameters
@@ -524,7 +546,12 @@ impl ApiClient {
     }
 
     /// Process HTTP response into ToolResponse
-    async fn process_response(&self, response: Response) -> Result<ToolResponse> {
+    async fn process_response(
+        &self,
+        response: Response,
+        operation: &Operation,
+        started: Instant,
+    ) -> Result<ToolResponse> {
         let status = response.status();
         let headers = response.headers().clone();
 
@@ -571,7 +598,25 @@ impl ApiClient {
         }
 
         if is_error {
-            error!("API request failed with status: {}", status);
+            // LEVEL BY CLASS (the bearer-passthrough contract: a non-2xx is the
+            // upstream's own answer, relayed verbatim — the bridge never
+            // validates on the backend's behalf). A 4xx is that answer to THIS
+            // caller's request (a missing id, a refused bearer, a 422): WARN, in
+            // the request-log form. A 5xx is the upstream failing: ERROR. A
+            // clean bridge therefore reads ERROR 0, and an ERROR-line census
+            // means what it says.
+            let line = upstream_answer_line(
+                &operation.method,
+                &operation.path,
+                &operation.operation_id,
+                status.as_u16(),
+                started.elapsed(),
+            );
+            if status.is_server_error() {
+                error!("{}", line);
+            } else {
+                warn!("{}", line);
+            }
         } else {
             info!("API request completed successfully");
         }
@@ -606,6 +651,30 @@ mod send_failure_line_tests {
         );
         assert!(!line.contains('?'), "never a query string: {line}");
         assert!(!line.contains("url"), "never the resolved URL: {line}");
+    }
+
+    /// The non-2xx ANSWER line carries the status and the path TEMPLATE —
+    /// by construction it cannot carry a body, a query string, the resolved
+    /// URL, or the word "error" that a census counts.
+    #[test]
+    fn upstream_answer_line_names_the_status_and_nothing_sensitive() {
+        let line = upstream_answer_line(
+            "GET",
+            "/api/v1/messages/{id}",
+            "get_message",
+            404,
+            Duration::from_millis(12),
+        );
+        assert_eq!(
+            line,
+            "upstream answered 404: GET /api/v1/messages/{id} (operation: get_message) — 12 ms"
+        );
+        assert!(!line.contains('?'), "never a query string: {line}");
+        assert!(!line.contains("url"), "never the resolved URL: {line}");
+        assert!(
+            !line.contains("ERROR"),
+            "a 4xx is never an ERROR line: {line}"
+        );
     }
 
     /// The wire string's shape is a contract callers match on ("[class: …] …"),
